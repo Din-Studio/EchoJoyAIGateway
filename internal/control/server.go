@@ -1069,10 +1069,14 @@ func (s *Server) handleDeleteAccessKey(c *gin.Context) {
 }
 
 func bindStrictJSON(c *gin.Context, target any) error {
-	if c.Request.ContentLength > maxControlJSONBodyBytes {
-		return &http.MaxBytesError{Limit: maxControlJSONBodyBytes}
+	return bindStrictJSONWithLimit(c, maxControlJSONBodyBytes, target)
+}
+
+func bindStrictJSONWithLimit(c *gin.Context, limit int64, target any) error {
+	if c.Request.ContentLength > limit {
+		return &http.MaxBytesError{Limit: limit}
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxControlJSONBodyBytes)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	raw, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return err
