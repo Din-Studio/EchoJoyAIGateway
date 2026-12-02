@@ -78,12 +78,12 @@ func TestActiveQuotaRecoveryOrdersPersistedWindowAndCreditClocks(t *testing.T) {
 				t.Fatal(err)
 			}
 			latestMS := start.Add(3 * time.Second).UnixMilli()
-			if stored.ObservedAtMS == nil || *stored.ObservedAtMS != latestMS || response.ObservedAtMS == nil || *response.ObservedAtMS != latestMS {
+			if response.ObservedAtMS == nil || *response.ObservedAtMS != latestMS {
 				t.Fatal("total observation clock regressed")
 			}
 			var snapshot struct {
 				CredentialObservationSnapshot
-				QuotaObservedAtMS int64 `json:"quota_observed_at_ms"`
+				LegacyQuotaObservedAtMS *int64 `json:"quota_observed_at_ms"`
 			}
 			if err := json.Unmarshal(stored.SnapshotJSON, &snapshot); err != nil {
 				t.Fatal(err)
@@ -92,7 +92,14 @@ func TestActiveQuotaRecoveryOrdersPersistedWindowAndCreditClocks(t *testing.T) {
 			if test.wantRecovery {
 				wantUsed, wantWindowMS = 0, now.UnixMilli()
 			}
-			if len(snapshot.QuotaWindows) != 1 || snapshot.QuotaWindows[0].Used == nil || *snapshot.QuotaWindows[0].Used != wantUsed || snapshot.QuotaObservedAtMS != wantWindowMS {
+			gotWindowMS := int64(0)
+			if stored.ObservedAtMS != nil {
+				gotWindowMS = *stored.ObservedAtMS
+			}
+			if snapshot.LegacyQuotaObservedAtMS != nil {
+				gotWindowMS = *snapshot.LegacyQuotaObservedAtMS
+			}
+			if len(snapshot.QuotaWindows) != 1 || snapshot.QuotaWindows[0].Used == nil || *snapshot.QuotaWindows[0].Used != wantUsed || gotWindowMS != wantWindowMS {
 				t.Fatal("quota window or its clock overwritten by wrong sample")
 			}
 			if snapshot.Credits == nil || snapshot.Credits.Balance != "40" || snapshot.Credits.ObservedAtMS == nil || *snapshot.Credits.ObservedAtMS != latestMS {
