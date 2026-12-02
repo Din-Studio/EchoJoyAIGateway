@@ -63,7 +63,7 @@
 <img src="./screenshot/architecture-overview.svg" alt="GPT-Load 统一接入与上游分流架构图" width="860">
 
 - **统一入口，保留原生协议** — 官方 API、云平台、模型服务和兼容中转统一管理；客户端继续使用 OpenAI、Anthropic 或 Gemini 原生接口，无需改造代码。
-- **统一管理 API Key 与订阅账号** — Codex、Claude、Antigravity、Grok、Muse Code 等订阅渠道与 API Key 渠道共享凭据管理、调度和健康体系。
+- **统一管理 API Key 与订阅账号** — Codex、Claude、Antigravity、Grok、Muse Code、Devin 等订阅渠道与 API Key 渠道共享凭据管理、调度和健康体系。
 - **内置调度与故障隔离** — 多凭据调度、可配置权重、重试、冷却、黑名单与会话亲和，降低单个凭据过载或失效的影响。
 
 分组优先级是有符号 32 位整数，默认 0，数值越大越优先。先选最高可用档，再在同档应用路由策略、软亲和和权重。可重试的执行失败直接降至下一可用档，不先耗尽同档凭据；最低档继续尝试剩余候选，各档共用转发次数预算。准备失败不触发降档，认证刷新优先重放原凭据，绑定会话保持原约束。优先级修改通过集群配置传播；调度进度仍由各副本独立维护。
@@ -186,7 +186,7 @@ CLIProxyAPI、New API 和 GPT-Load API Key 渠道支持非流式 `POST /v1/alpha
 
 - **官方与云平台**：OpenAI、Anthropic、Gemini、xAI、Azure OpenAI、AWS Bedrock、Google Vertex AI
 - **常用模型服务**：DeepSeek、Moonshot AI、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（聊天）、Cohere（文本重排序）、OpenCode Go、OpenCode Zen、Modelflare
-- **订阅渠道**：Codex、Claude、Antigravity、Grok、Muse Code
+- **订阅渠道**：Codex、Claude、Antigravity、Grok、Muse Code、Devin
 - **自定义**：OpenAI Compatible（任意兼容中转）
 
 OpenCode Go / Zen 使用 API Key，通过现有多协议网关适配器接入原生 Chat Completions、无状态 Responses 创建和 Anthropic Messages，支持流式请求及模型发现。客户端需要选择上游模型支持的协议，这两个预设不自动转换协议。自定义 Base URL 填写不含 `/v1` 的网关根地址；暂不开放 Gemini 原生请求和 Responses 资源操作。Go 客户端应保留编程工具身份及对话会话头。

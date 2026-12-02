@@ -3,6 +3,7 @@ package cpa
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -229,4 +230,79 @@ func indexProviderBridges(bridges ...providerBridge) map[channel.ProviderKind]pr
 		indexed[bridge.ProviderKind()] = bridge
 	}
 	return indexed
+}
+
+// classifyStandardProviderError 统一处理仅依赖标准状态码、错误码与 Retry-After 的订阅渠道错误分类。
+func classifyStandardProviderError(
+	ctx context.Context,
+	err error,
+	providerName string,
+) (int, *execution.ErrorEvidence) {
+	if err == nil {
+		return 0, nil
+	}
+	status := 0
+	var statusError interface{ StatusCode() int }
+	if errors.As(err, &statusError) && statusError != nil {
+		status = statusError.StatusCode()
+	}
+	kind := execution.ErrorKindTransport
+	if errors.Is(err, context.DeadlineExceeded) || ctx != nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		kind = execution.ErrorKindTimeout
+	} else if errors.Is(err, context.Canceled) || ctx != nil && errors.Is(context.Cause(ctx), context.Canceled) {
+		kind = execution.ErrorKindCanceled
+	} else if status != 0 {
+		kind = execution.ErrorKindHTTP
+	}
+	code := ""
+	var coded interface{ ErrorCode() string }
+	if errors.As(err, &coded) && coded != nil {
+		code = safeScalar(coded.ErrorCode())
+	}
+	evidence := &execution.ErrorEvidence{
+		Kind: kind, StatusCode: status, Code: code,
+		Summary: standardProviderErrorSummary(providerName, status),
+	}
+	var retry interface{ RetryAfter() *time.Duration }
+	if errors.As(err, &retry) && retry != nil {
+		if value := retry.RetryAfter(); value != nil && *value > 0 {
+			evidence.RetryAfter = *value
+		}
+	}
+	switch {
+	case status == http.StatusUnauthorized:
+		evidence.Hint = execution.FailureHintRefreshRequired
+		evidence.ReplaySafety = execution.ReplaySafetyRejectedBeforeProcessing
+	case status == http.StatusForbidden || status == http.StatusPaymentRequired:
+		evidence.Hint = execution.FailureHintCandidateUnavailable
+		evidence.ReplaySafety = execution.ReplaySafetyRejectedBeforeProcessing
+	case status == http.StatusTooManyRequests:
+		evidence.Hint = execution.FailureHintRateLimited
+	case status >= http.StatusInternalServerError:
+		evidence.Hint = execution.FailureHintHostError
+	}
+	annotateProviderErrorEvidence(evidence, err)
+	return status, evidence
+}
+
+func standardProviderErrorSummary(providerName string, status int) string {
+	switch {
+	case status == http.StatusUnauthorized:
+		return providerName + " authorization was rejected"
+	case status == http.StatusForbidden:
+		return providerName + " access was denied"
+	case status == http.StatusTooManyRequests:
+		return providerName + " upstream rate limit was reached"
+	case status >= http.StatusInternalServerError:
+		return providerName + " upstream service failed"
+	case status >= http.StatusBadRequest:
+		return providerName + " upstream request was rejected"
+	default:
+		return providerName + " upstream request failed"
+	}
+}
+
+// 私有二进制上游在 Provider 内识别帧，不让通用 SSE 观察器解释二进制字节。
+type providerStreamBodyObserver interface {
+	ObserveStreamBody(context.Context, io.ReadCloser, http.Header) io.ReadCloser
 }
