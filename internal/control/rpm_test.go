@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -12,6 +14,68 @@ import (
 	"gpt-load/internal/platform/config"
 	"gpt-load/internal/state"
 )
+
+func TestModernSubscriptionRPMPeakDistinguishesEmptyFromFailure(t *testing.T) {
+	zero, peak := int64(0), int64(9)
+	for _, test := range []struct {
+		name     string
+		age      time.Duration
+		fail     bool
+		wantPeak *int64
+	}{
+		{name: "no records", wantPeak: &zero},
+		{name: "recent records", age: time.Minute, wantPeak: &peak},
+		{name: "expired records", age: 2 * time.Hour, wantPeak: &zero},
+		{name: "query failure", fail: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			initControlI18n(t)
+			fixture, groupID, credentialID := newSubscriptionCredentialFixture(t)
+			now := time.Now().Truncate(time.Minute)
+			fixture.service.now = func() time.Time { return now }
+			switch {
+			case test.age == time.Minute:
+				stats := cluster.NewRPMStats(fixture.cluster)
+				for range peak {
+					stats.RecordCredential(t.Context(), credentialID)
+				}
+			case test.age > time.Hour:
+				minutesKey := fixture.cluster.Key(fmt.Sprintf("{cred:%d}", credentialID), "rpm_stats", "minutes")
+				bucketField := strconv.FormatInt(now.Add(-test.age).UnixMilli(), 10)
+				if err := fixture.cluster.HSet(t.Context(), minutesKey, bucketField, fmt.Sprintf("7:0:%d", peak)).Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.fail {
+				fixture.redis.Close()
+			}
+			engine := gin.New()
+			newTestServer(t, &config.Config{AuthKey: authTestKey}, fixture.service).RegisterRoutes(engine)
+			result := performGroupCollectionRequest(engine,
+				fmt.Sprintf("/api/modern/groups/%d/credentials", groupID), "Bearer "+authTestKey)
+			if result.Code != http.StatusOK {
+				t.Fatalf("collection status=%d body=%s", result.Code, result.Body.String())
+			}
+			var data struct {
+				Items []ModernCredentialItem `json:"items"`
+			}
+			if err := json.Unmarshal(decodeGroupCollectionSuccessData(t, result), &data); err != nil {
+				t.Fatal(err)
+			}
+			if len(data.Items) != 1 || data.Items[0].CredentialID != credentialID {
+				t.Fatalf("unexpected credential collection: %+v", data.Items)
+			}
+			got := data.Items[0].RPMPeakHour
+			if test.wantPeak == nil {
+				if got != nil {
+					t.Fatalf("query failure reported RPM %d", *got)
+				}
+			} else if got == nil || *got != *test.wantPeak {
+				t.Fatalf("expected RPM %d, response=%s", *test.wantPeak, result.Body.String())
+			}
+		})
+	}
+}
 
 func TestRPMCollectionsSortBeforePagination(t *testing.T) {
 	one, high := int64(1), int64(80)
