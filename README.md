@@ -63,7 +63,7 @@ Your application only needs one base URL and one AccessKey. Providers, accounts,
 <img src="./screenshot/architecture-overview.svg" alt="GPT-Load unified access and upstream routing architecture" width="860">
 
 - **One gateway, native protocols** — Manage official APIs, cloud platforms, model services, and compatible relays together while clients keep their OpenAI, Anthropic, or Gemini native interfaces.
-- **One mechanism for API keys and subscriptions** — Codex, Claude, Antigravity, Grok, and API-key channels share credential management, scheduling, and health handling.
+- **One mechanism for API keys and subscriptions** — Codex, Claude, Antigravity, Grok, Muse Code, and API-key channels share credential management, scheduling, and health handling.
 - **Scheduling and failure isolation built in** — Multi-credential scheduling, configurable weights, retries, cooldown, blacklisting, and session affinity reduce the impact of overloaded or failing credentials.
 
 Group priority is a signed 32-bit integer, defaulting to 0; higher values take precedence. The highest available tier is selected before route strategy, soft affinity, and weights within that tier. A retryable execution failure moves directly to the next available tier without exhausting peers; the lowest tier tries remaining candidates. All tiers share the forwarding-attempt budget. Preparation failures do not advance tiers, authentication refresh replays the original credential first, and bound sessions keep their constraints. Priority edits propagate through cluster configuration; scheduling progress remains per replica.
@@ -186,7 +186,7 @@ The CLIProxyAPI, New API, and GPT-Load API-key channels support non-streaming `P
 
 - **Official and cloud** — OpenAI, Anthropic, Gemini, xAI, Azure OpenAI, AWS Bedrock, Google Vertex AI
 - **Model services** — DeepSeek, Moonshot AI, SiliconFlow, Zhipu AI, Alibaba, Volcengine, OpenRouter, Cline, Groq, Vercel AI Gateway, Jev, Cerebras, Mistral, Nebius, Parasail, Wafer, Hugging Face (Chat), Cohere (text reranking), OpenCode Go, OpenCode Zen, Modelflare
-- **Subscription** — Codex, Claude, Antigravity, Grok
+- **Subscription** — Codex, Claude, Antigravity, Grok, Muse Code
 - **Custom** — OpenAI Compatible (any compatible relay)
 
 OpenCode Go / Zen use API keys and the existing multi-protocol gateway adapter for native Chat Completions, stateless Responses creation, and Anthropic Messages, including streaming and model discovery. Choose the protocol supported by the upstream model; these presets do not convert protocols automatically. Custom Base URLs use the gateway root without `/v1`. Gemini-native requests and Responses resource operations are not enabled. Go clients should preserve their coding-client identity and conversation session headers.

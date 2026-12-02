@@ -63,7 +63,7 @@ API キー、サブスクリプションアカウント、トラフィック制�
 <img src="./screenshot/architecture-overview.svg" alt="GPT-Load の統合アクセスとアップストリームルーティング構成図" width="860">
 
 - **単一ゲートウェイでネイティブプロトコルを維持** — 公式 API、クラウド基盤、モデルサービス、互換中継を一元管理しながら、クライアントは OpenAI、Anthropic、Gemini のネイティブインターフェイスをそのまま使えます。
-- **API キーとサブスクリプションを統一管理** — Codex、Claude、Antigravity、Grok と API キーチャネルで、認証情報管理・スケジューリング・健全性管理を共通化します。
+- **API キーとサブスクリプションを統一管理** — Codex、Claude、Antigravity、Grok、Muse Code と API キーチャネルで、認証情報管理・スケジューリング・健全性管理を共通化します。
 - **スケジューリングと障害分離を内蔵** — 複数認証情報のスケジューリング、設定可能なウェイト、リトライ、クールダウン、ブラックリスト、セッションアフィニティにより、過負荷や失効の影響を抑えます。
 
 グループ優先度は符号付き 32 ビット整数で、既定値は 0、値が大きいほど優先されます。利用可能な最上位の階層を選び、同じ階層内でルート戦略、ソフトアフィニティ、重みを適用します。再試行可能な実行失敗では同じ階層の候補を使い切らず次の階層へ進み、最下位では残りの候補を試します。転送試行回数の上限は全階層で共通です。準備失敗では降格せず、認証更新は元の認証情報を先に再実行し、固定セッションの制約を維持します。優先度変更はクラスタ設定で伝播し、割り当て進捗はレプリカごとに保持します。
@@ -186,7 +186,7 @@ CLIProxyAPI、New API、GPT-Load の API Key チャネルは、非ストリー�
 
 - **公式・クラウド**：OpenAI、Anthropic、Gemini、xAI、Azure OpenAI、AWS Bedrock、Google Vertex AI
 - **モデルサービス**：DeepSeek、Moonshot AI、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（チャット）、Cohere（テキストリランキング）、OpenCode Go、OpenCode Zen、Modelflare
-- **サブスクリプション**：Codex、Claude、Antigravity、Grok
+- **サブスクリプション**：Codex、Claude、Antigravity、Grok、Muse Code
 - **カスタム**：OpenAI Compatible（任意の互換中継）
 
 OpenCode Go / Zen は API キーと既存のマルチプロトコルゲートウェイアダプターを使用し、ネイティブ Chat Completions、ステートレスな Responses 作成、Anthropic Messages に対応します。ストリーミングとモデル検出も利用できます。上流モデルが対応するプロトコルを選択してください。自動プロトコル変換は行いません。カスタム Base URL には `/v1` を含めないゲートウェイのルートを指定します。Gemini ネイティブリクエストと Responses リソース操作は対象外です。Go クライアントはコーディングツールの識別情報と会話セッションヘッダーを保持してください。

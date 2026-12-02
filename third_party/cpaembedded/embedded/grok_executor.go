@@ -353,14 +353,14 @@ func normalizeGrokExecutionError(err error) error {
 			retryAfter = *value
 		}
 	}
-	code := boundedGrokExecutionCode([]byte(statusError.Error()))
+	code := boundedExecutionErrorCode([]byte(statusError.Error()))
 	return &GrokExecutionError{
 		status: status, code: code, retryAfter: retryAfter,
 		summary: grokExecutionSummary(status, code),
 	}
 }
 
-func boundedGrokExecutionCode(raw []byte) string {
+func boundedExecutionErrorCode(raw []byte) string {
 	var payload struct {
 		Code  string `json:"code"`
 		Error any    `json:"error"`
