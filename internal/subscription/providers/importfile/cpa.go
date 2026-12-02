@@ -9,6 +9,11 @@ import (
 // 导入字段包含认证所需的临时字段，持久化仍由各渠道生成固定凭据结构。
 func cpaImportFields(channelID channel.ID) []string {
 	switch channelID {
+	case channel.Devin:
+		return []string{
+			"type", "session_token", "api_key", "user_id", "org_id",
+			"device_seed", "auth_kind", "base_url",
+		}
 	case channel.Muse:
 		return []string{
 			"type", "auth_kind", "dca_token", "access_token", "email",
@@ -62,6 +67,10 @@ func mapCPA(object map[string]any, channelID channel.ID) (map[string]any, string
 	if channelID == channel.Muse {
 		// Muse 使用 DCA 令牌重新兑换密钥，没有 refresh_token。
 		if stringValue(m.out["dca_token"]) == "" && !strings.HasPrefix(stringValue(m.out["access_token"]), "dca:") {
+			m.fail("invalid_credential")
+		}
+	} else if channelID == channel.Devin {
+		if stringValue(m.out["session_token"]) == "" && stringValue(m.out["api_key"]) == "" {
 			m.fail("invalid_credential")
 		}
 	} else {

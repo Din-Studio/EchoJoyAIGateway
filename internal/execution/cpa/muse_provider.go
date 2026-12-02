@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"gpt-load/internal/channel"
 	"gpt-load/internal/execution"
@@ -191,70 +190,9 @@ func museContinuityScope(base, credentialID, model, attemptID string) string {
 func (*museProviderBridge) ClassifyError(
 	ctx context.Context,
 	err error,
-	credential providerCredential,
+	_ providerCredential,
 ) (int, *execution.ErrorEvidence) {
-	if err == nil {
-		return 0, nil
-	}
-	status := 0
-	var statusError interface{ StatusCode() int }
-	if errors.As(err, &statusError) && statusError != nil {
-		status = statusError.StatusCode()
-	}
-	kind := execution.ErrorKindTransport
-	if errors.Is(err, context.DeadlineExceeded) || ctx != nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-		kind = execution.ErrorKindTimeout
-	} else if errors.Is(err, context.Canceled) || ctx != nil && errors.Is(context.Cause(ctx), context.Canceled) {
-		kind = execution.ErrorKindCanceled
-	} else if status != 0 {
-		kind = execution.ErrorKindHTTP
-	}
-	code := ""
-	var coded interface{ ErrorCode() string }
-	if errors.As(err, &coded) && coded != nil {
-		code = safeScalar(coded.ErrorCode())
-	}
-	evidence := &execution.ErrorEvidence{
-		Kind: kind, StatusCode: status, Code: code,
-		Summary: museProviderErrorSummary(status),
-	}
-	var retry interface{ RetryAfter() *time.Duration }
-	if errors.As(err, &retry) && retry != nil {
-		if value := retry.RetryAfter(); value != nil && *value > 0 {
-			evidence.RetryAfter = *value
-		}
-	}
-	switch {
-	case status == http.StatusUnauthorized:
-		evidence.Hint = execution.FailureHintRefreshRequired
-		evidence.ReplaySafety = execution.ReplaySafetyRejectedBeforeProcessing
-	case status == http.StatusForbidden || status == http.StatusPaymentRequired:
-		evidence.Hint = execution.FailureHintCandidateUnavailable
-		evidence.ReplaySafety = execution.ReplaySafetyRejectedBeforeProcessing
-	case status == http.StatusTooManyRequests:
-		evidence.Hint = execution.FailureHintRateLimited
-	case status >= http.StatusInternalServerError:
-		evidence.Hint = execution.FailureHintHostError
-	}
-	annotateProviderErrorEvidence(evidence, err)
-	return status, evidence
-}
-
-func museProviderErrorSummary(status int) string {
-	switch {
-	case status == http.StatusUnauthorized:
-		return "Muse authorization was rejected"
-	case status == http.StatusForbidden:
-		return "Muse access was denied"
-	case status == http.StatusTooManyRequests:
-		return "Muse upstream rate limit was reached"
-	case status >= http.StatusInternalServerError:
-		return "Muse upstream service failed"
-	case status >= http.StatusBadRequest:
-		return "Muse upstream request was rejected"
-	default:
-		return "Muse upstream request failed"
-	}
+	return classifyStandardProviderError(ctx, err, "Muse")
 }
 
 var _ providerBridge = (*museProviderBridge)(nil)

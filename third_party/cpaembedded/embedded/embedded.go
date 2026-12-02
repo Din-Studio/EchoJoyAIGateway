@@ -924,8 +924,14 @@ func (o *executionObservation) observe(request *http.Request) {
 		clear(body)
 		return
 	}
-	effort := thinking.ExtractTranslatedReasoningEffort(body, o.provider)
-	mode, budget := extractReasoningDetails(body, o.provider)
+	var effort, mode string
+	var budget *int64
+	if o.provider == ProviderDevin {
+		effort = devinWireReasoningEffort(body)
+	} else {
+		effort = thinking.ExtractTranslatedReasoningEffort(body, o.provider)
+		mode, budget = extractReasoningDetails(body, o.provider)
+	}
 	clear(body)
 	if effort == "" && mode == "" && budget == nil {
 		return
