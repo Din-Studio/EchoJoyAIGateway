@@ -932,6 +932,8 @@ func (o *executionObservation) observe(request *http.Request) {
 		effort = thinking.ExtractTranslatedReasoningEffort(body, o.provider)
 		mode, budget = extractReasoningDetails(body, o.provider)
 	}
+	// CPA 的零拷贝解析结果可能引用 body，清理请求体前保留独立副本。
+	effort = strings.Clone(effort)
 	clear(body)
 	if effort == "" && mode == "" && budget == nil {
 		return
