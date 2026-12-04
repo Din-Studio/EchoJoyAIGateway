@@ -8,7 +8,10 @@ import (
 	"gpt-load/internal/protocol"
 )
 
-const vertexGeminiRouteResolver spec.RouteResolverID = "vertex_gemini_native"
+const (
+	vertexGeminiRouteResolver     spec.RouteResolverID = "vertex_gemini_native"
+	vertexEmbeddingsRouteResolver spec.RouteResolverID = "vertex_embeddings"
+)
 
 func GoogleVertex() spec.Module {
 	return spec.Module{
@@ -37,6 +40,13 @@ func GoogleVertex() spec.Module {
 				EndpointPolicy:    spec.EndpointCloudParams,
 			},
 			Routes: []spec.Route{
+				{
+					ClientProtocol: protocol.OpenAIEmbeddings,
+					Operation:      execution.OperationEmbeddingsCreate,
+					Mode:           execution.RouteConverted,
+					Resolver:       vertexEmbeddingsRouteResolver,
+					PossibleModes:  []execution.RouteMode{execution.RouteConverted},
+				},
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationChatCompletion, execution.RouteConverted),
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationListModels, execution.RouteConverted),
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationProbe, execution.RouteConverted),
@@ -60,10 +70,25 @@ func GoogleVertex() spec.Module {
 					Resolver:       vertexGeminiRouteResolver,
 					PossibleModes:  []execution.RouteMode{execution.RouteConverted, execution.RouteNative},
 				},
+				{
+					ClientProtocol: protocol.GeminiEmbeddings,
+					Operation:      execution.OperationEmbeddingsCreate,
+					Mode:           execution.RouteNative,
+					Resolver:       vertexEmbeddingsRouteResolver,
+					PossibleModes:  []execution.RouteMode{execution.RouteNative},
+				},
+				{
+					ClientProtocol: protocol.GeminiEmbeddings,
+					Operation:      execution.OperationProbe,
+					Mode:           execution.RouteNative,
+					Resolver:       vertexEmbeddingsRouteResolver,
+					PossibleModes:  []execution.RouteMode{execution.RouteNative},
+				},
 			},
 		},
 		Extensions: spec.Extensions{RouteResolvers: map[spec.RouteResolverID]spec.RouteResolver{
-			vertexGeminiRouteResolver: resolveVertexGeminiRoute,
+			vertexGeminiRouteResolver:     resolveVertexGeminiRoute,
+			vertexEmbeddingsRouteResolver: resolveVertexEmbeddingsRoute,
 		}},
 	}
 }
@@ -74,6 +99,22 @@ func resolveVertexGeminiRoute(upstreamModel string, defaultMode execution.RouteM
 		return execution.RouteNative
 	}
 	return defaultMode
+}
+
+func resolveVertexEmbeddingsRoute(upstreamModel string, defaultMode execution.RouteMode) execution.RouteMode {
+	if _, supported := NormalizeVertexEmbeddingsModel(upstreamModel); !supported {
+		return ""
+	}
+	return defaultMode
+}
+
+// NormalizeVertexEmbeddingsModel 只接受已核对 embedContent 接口的 publisher 模型。
+func NormalizeVertexEmbeddingsModel(upstreamModel string) (string, bool) {
+	model, ok := NormalizeVertexGeminiModel(upstreamModel)
+	if !ok || model != "gemini-embedding-2" {
+		return "", false
+	}
+	return model, true
 }
 
 // NormalizeVertexGeminiModel returns the Vertex resource ID for a Gemini,
