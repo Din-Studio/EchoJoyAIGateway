@@ -186,8 +186,8 @@ func BuildContainer() (*dig.Container, error) {
 				openAI, openAIResponses, openAIImages, openAIEmbeddings, rerank, decisions, anthropic, gemini, geminiEmbeddings,
 			)
 		},
-		func(registry *channel.Registry) (*bifrostexecutor.RuntimeManager, error) {
-			return bifrostexecutor.NewManagedRuntime(registry)
+		func(registry *channel.Registry, cfg *config.Config) (*bifrostexecutor.RuntimeManager, error) {
+			return bifrostexecutor.NewManagedRuntime(registry, cfg.UpstreamUserAgentFallback)
 		},
 		func(adapters *provideradapter.Registry, credentials *state.CredentialRegistry) *state.Manager {
 			manager := state.NewManager()
