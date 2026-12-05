@@ -18,10 +18,12 @@ import (
 
 	"gpt-load/internal/accessquota"
 	"gpt-load/internal/automodel"
+	channelspec "gpt-load/internal/channel/spec"
 	"gpt-load/internal/codexrecovery"
 	"gpt-load/internal/dialect"
 	"gpt-load/internal/execution"
 	"gpt-load/internal/execution/responsealias"
+	"gpt-load/internal/execution/upstreamid"
 	"gpt-load/internal/health"
 	"gpt-load/internal/protocol"
 	"gpt-load/internal/scheduler"
@@ -679,11 +681,12 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		cancel()
 		releaseInput()
 		releaseGroup()
-		for _, name := range []string{"X-Request-Id", "Request-Id", "Openai-Request-Id", "X-Oai-Request-Id"} {
-			if value := result.Header.Get(name); value != "" && len(value) <= 1024 {
-				result.UpstreamRequestID = recorder.redactor.String(value, credential.secrets...)
-				break
-			}
+		var idRule channelspec.UpstreamRequestID
+		if h.channels != nil {
+			idRule, _ = h.channels.UpstreamRequestID(selection.ChannelID)
+		}
+		if value := upstreamid.ResolveHeaders(idRule, result.Header, credential.secrets...); value != "" {
+			result.UpstreamRequestID = recorder.redactor.String(value, credential.secrets...)
 		}
 		decision := judgeUpstreamResult(result, h.now(), health.DecisionContext{ErrorRules: selection.Group.ErrorRules, DefaultRateLimitCooldown: fixedCooldown, CredentialRefreshable: selection.Group.ConnectionType == "subscription", Method: http.MethodPost, Operation: execution.OperationResponsesCreate})
 		var index int

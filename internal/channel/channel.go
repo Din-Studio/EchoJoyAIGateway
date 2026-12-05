@@ -516,6 +516,16 @@ func (r *Registry) ResponseScrub(id ID) (spec.ResponseScrub, bool) {
 	return cloneResponseScrub(definition.responseScrub), true
 }
 
+// UpstreamRequestID returns an independent copy of the channel-specific
+// upstream request ID extraction rule.
+func (r *Registry) UpstreamRequestID(id ID) (spec.UpstreamRequestID, bool) {
+	definition, ok := r.lookup(id)
+	if !ok {
+		return spec.UpstreamRequestID{}, false
+	}
+	return cloneUpstreamRequestID(definition.upstreamRequestID), true
+}
+
 // SupportsAuthorizationMethod reports whether a subscription channel declares one entry flow.
 func (r *Registry) SupportsAuthorizationMethod(id ID, method AuthorizationMethod) bool {
 	descriptor, ok := r.Get(id)
@@ -724,6 +734,7 @@ type definition struct {
 	connection              spec.Connection
 	capabilities            spec.CapabilityBindings
 	responseScrub           spec.ResponseScrub
+	upstreamRequestID       spec.UpstreamRequestID
 	endpointPolicy          spec.EndpointPolicy
 	fixedBaseURL            string
 	fixedTargetConfig       json.RawMessage

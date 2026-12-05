@@ -151,39 +151,41 @@ func (r *Runtime) Execute(parent context.Context, spec execution.AttemptSpec) (r
 		return unaryContextFailure(requestContext, false)
 	}
 
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
 		captureAppliedReasoning(&outcome.err.ExtraFields.RawRequest, &appliedReasoning)
 		if prepared.mode == channel.RouteConverted {
-			return convertedUnaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+			return convertedUnaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 		}
-		return unaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		return unaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 	}
 	if outcome.response != nil {
 		captureAppliedReasoning(&outcome.response.ExtraFields.RawRequest, &appliedReasoning)
 	}
-	if failure := largeUnaryResponseFailure(bifrostContext); failure != nil {
+	if failure := largeUnaryResponseFailureForMeta(meta, bifrostContext); failure != nil {
 		return *failure
 	}
 	if outcome.response == nil {
 		return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned no response")
 	}
+	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
+	requestID := meta.ObserveHeaders(headers)
 	body, usageEvidence, err := encodeChatResponse(outcome.response)
 	if err != nil {
-		return startedUnaryFailure(
+		return startedUnaryFailureWithRequestID(
 			http.StatusOK,
-			responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false),
+			headers,
+			requestID,
 			execution.ErrorKindInternal,
 			"encode upstream response",
 		)
 	}
-	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
 	if needsClientModelAlias(spec) {
 		body, err = rewriteClientResponseModel(spec.ClientProtocol, body, spec.ClientModel)
 		if err != nil {
-			return startedUnaryFailure(http.StatusOK, headers, execution.ErrorKindInternal, "rewrite converted response model")
+			return startedUnaryFailureWithRequestID(http.StatusOK, headers, requestID, execution.ErrorKindInternal, "rewrite converted response model")
 		}
 	}
-	requestID := upstreamRequestID(headers)
 	return execution.AttemptResult{
 		DispatchState:     execution.DispatchMaybeSent,
 		ResponseStarted:   true,
@@ -273,13 +275,14 @@ func (r *Runtime) ExecuteStream(
 		return streamContextFailure(requestContext, preResponse.expired(), false, nil, "", "", nil)
 	}
 	preResponse.stop()
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
 		captureAppliedReasoning(&outcome.err.ExtraFields.RawRequest, &appliedReasoning)
 		var result execution.StreamResult
 		if prepared.mode == channel.RouteConverted {
-			result = convertedStreamErrorResult(outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
+			result = convertedStreamErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
 		} else {
-			result = streamErrorResult(outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
+			result = streamErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
 		}
 		markPromotedStreamRejectionReplaySafe(&result)
 		return result
@@ -289,7 +292,7 @@ func (r *Runtime) ExecuteStream(
 	}
 
 	headers := responseHeaders(nil, bifrostContext, true)
-	requestID := upstreamRequestID(headers)
+	requestID := meta.ObserveHeaders(headers)
 	ready := execution.StreamEvent{
 		Sequence:          1,
 		Kind:              execution.StreamEventReady,
@@ -347,16 +350,16 @@ func (r *Runtime) ExecuteStream(
 			}
 			if chunk == nil {
 				callCancel()
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 			if chunk.BifrostError != nil {
 				captureAppliedReasoning(&chunk.BifrostError.ExtraFields.RawRequest, &appliedReasoning)
 				callCancel()
-				return streamErrorResult(chunk.BifrostError, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+				return streamErrorResultForMeta(meta, chunk.BifrostError, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 			if chunk.BifrostChatResponse == nil {
 				callCancel()
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 
 			response := chunk.BifrostChatResponse
@@ -367,7 +370,7 @@ func (r *Runtime) ExecuteStream(
 			payload, chunkUsage, err := encodeChatResponse(response)
 			if err != nil {
 				callCancel()
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 			if needsClientModelAlias(spec) {
 				payload, err = rewriteClientResponseModel(spec.ClientProtocol, payload, spec.ClientModel)
@@ -1573,6 +1576,10 @@ func streamingSDKIdleGuard(configured time.Duration) time.Duration {
 }
 
 func largeUnaryResponseFailure(bifrostContext *schemas.BifrostContext) *execution.AttemptResult {
+	return largeUnaryResponseFailureForMeta(nil, bifrostContext)
+}
+
+func largeUnaryResponseFailureForMeta(meta *responseMeta, bifrostContext *schemas.BifrostContext) *execution.AttemptResult {
 	if bifrostContext == nil {
 		return nil
 	}
@@ -1584,9 +1591,14 @@ func largeUnaryResponseFailure(bifrostContext *schemas.BifrostContext) *executio
 		_ = reader.Close()
 	}
 	headers := responseHeaders(nil, bifrostContext, false)
-	result := startedUnaryFailure(
+	requestID := upstreamRequestID(headers)
+	if meta != nil {
+		requestID = meta.ObserveHeaders(headers)
+	}
+	result := startedUnaryFailureWithRequestID(
 		http.StatusOK,
 		headers,
+		requestID,
 		execution.ErrorKindInternal,
 		"upstream response exceeds size limit",
 	)

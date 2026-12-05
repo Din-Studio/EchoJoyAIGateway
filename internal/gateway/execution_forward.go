@@ -552,7 +552,9 @@ func (forwarder *ExecutionForwarder) ForwardStream(
 		result.StatusCode = ready.StatusCode
 		result.Header = ready.Header.Clone()
 		result.ResponseStarted = true
-		result.UpstreamRequestID = ready.UpstreamRequestID
+		if result.UpstreamRequestID == "" {
+			result.UpstreamRequestID = ready.UpstreamRequestID
+		}
 	}
 	if emptyResponse {
 		// 上游自然结束却没有任何产出。保留已压住的原始字节，

@@ -351,14 +351,14 @@ func (r *Runtime) executePassthrough(
 	case <-callContext.Done():
 		return unaryContextFailure(requestContext, preResponse.expired())
 	}
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
-		return unaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		return unaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 	}
 	if outcome.stream == nil {
 		return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned no response stream")
 	}
 
-	scrubber := r.responseScrubber(spec)
 	responseObserved := false
 	status := 0
 	var headers http.Header
@@ -379,7 +379,7 @@ func (r *Runtime) executePassthrough(
 			if chunk == nil || chunk.BifrostError != nil {
 				cancelCall()
 				if chunk != nil && chunk.BifrostError != nil {
-					return unaryErrorResult(chunk.BifrostError, bifrostContext, prepared.secrets)
+					return unaryErrorResultForMeta(meta, chunk.BifrostError, bifrostContext, prepared.secrets)
 				}
 				return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned an invalid response chunk")
 			}
@@ -393,11 +393,10 @@ func (r *Runtime) executePassthrough(
 				preResponse.stop()
 				status = response.StatusCode
 				headers = responseHeaders(response.Headers, bifrostContext, false)
-				scrubber.scrubHeaders(headers)
-				requestID = upstreamRequestID(headers)
+				requestID = meta.ObserveHeaders(headers)
 			} else if response.StatusCode != status {
 				cancelCall()
-				return startedUnaryFailure(status, headers, execution.ErrorKindInternal, "execution runtime changed response status")
+				return startedUnaryFailureWithRequestID(status, headers, requestID, execution.ErrorKindInternal, "execution runtime changed response status")
 			}
 			limit := r.unaryResponseBodyLimit(spec)
 			if status < http.StatusOK || status >= http.StatusMultipleChoices {
@@ -405,14 +404,14 @@ func (r *Runtime) executePassthrough(
 			}
 			if int64(len(response.Body)) > limit-int64(body.Len()) {
 				cancelCall()
-				return startedUnaryFailure(status, headers, execution.ErrorKindInternal, "upstream response exceeds size limit")
+				return startedUnaryFailureWithRequestID(status, headers, requestID, execution.ErrorKindInternal, "upstream response exceeds size limit")
 			}
 			_, _ = body.Write(response.Body)
 			if response.PassthroughUsage != nil {
 				chunkUsage, err := usageEvidenceFromPassthroughForSpec(spec, response.PassthroughUsage)
 				if err != nil {
 					cancelCall()
-					return startedUnaryFailure(status, headers, execution.ErrorKindInternal, "normalize upstream usage")
+					return startedUnaryFailureWithRequestID(status, headers, requestID, execution.ErrorKindInternal, "normalize upstream usage")
 				}
 				usageEvidence = cloneUsage(chunkUsage)
 			}
@@ -425,7 +424,7 @@ complete:
 		bodyBytes = bytes.Clone(bodyBytes)
 	}
 	if headers.Get("Content-Encoding") == "" && looksLikeEncodedResponse(bodyBytes) {
-		return startedUnaryFailure(status, headers, execution.ErrorKindInternal, "encoded upstream response cannot be safely forwarded")
+		return startedUnaryFailureWithRequestID(status, headers, requestID, execution.ErrorKindInternal, "encoded upstream response cannot be safely forwarded")
 	}
 	var model string
 	if responsemodel.IsConversation(spec.ClientProtocol, spec.Operation) {
@@ -436,13 +435,16 @@ complete:
 		model = openAIResponseModel(bodyBytes, spec.UpstreamModel)
 	}
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		if headers.Get("Content-Encoding") == "" {
+			requestID = meta.ObserveJSONBody(bodyBytes)
+		}
 		if prepared.mode == channel.RouteConverted && spec.ClientProtocol == protocol.OpenAIImages {
 			var err error
 			bodyBytes, usageEvidence, err = geminiimage.ConvertResponse(bodyBytes)
 			httpheader.StripRepresentationMetadata(headers)
 			headers.Set("Content-Type", "application/json")
 			if err != nil {
-				failure := startedUnaryFailure(http.StatusBadGateway, headers, execution.ErrorKindProvider, geminiimage.ErrInvalidResponse.Error())
+				failure := startedUnaryFailureWithRequestID(http.StatusBadGateway, headers, requestID, execution.ErrorKindProvider, geminiimage.ErrInvalidResponse.Error())
 				failure.Error.Code = "invalid_image_response"
 				failure.Error.StatusCode = http.StatusBadGateway
 				failure.Error.Hint = execution.FailureHintRequestRejected
@@ -457,7 +459,7 @@ complete:
 			httpheader.StripRepresentationMetadata(headers)
 			headers.Set("Content-Type", "application/json")
 			if err != nil {
-				failure := startedUnaryFailure(http.StatusBadGateway, headers, execution.ErrorKindProvider, geminiembedding.ErrInvalidResponse.Error())
+				failure := startedUnaryFailureWithRequestID(http.StatusBadGateway, headers, requestID, execution.ErrorKindProvider, geminiembedding.ErrInvalidResponse.Error())
 				failure.Error.Code = "invalid_embedding_response"
 				failure.Error.StatusCode = http.StatusBadGateway
 				failure.Error.Hint = execution.FailureHintRequestRejected
@@ -466,10 +468,10 @@ complete:
 			}
 			model = openAIResponseModel(bodyBytes, "")
 		}
-		if rewrite := nativeResponseRewrite(spec, scrubber); rewrite != nil && headers.Get("Content-Encoding") == "" {
+		if rewrite := nativeResponseRewrite(spec, meta.Scrubber()); rewrite != nil && headers.Get("Content-Encoding") == "" {
 			rewritten, err := rewrite(bodyBytes)
 			if err != nil {
-				return startedUnaryFailure(status, headers, execution.ErrorKindInternal, "rewrite native response")
+				return startedUnaryFailureWithRequestID(status, headers, requestID, execution.ErrorKindInternal, "rewrite native response")
 			}
 			if !bytes.Equal(rewritten, bodyBytes) {
 				httpheader.StripRepresentationMetadata(headers)
@@ -487,7 +489,7 @@ complete:
 			Usage:             usageEvidence,
 		}
 	}
-	evidence := passthroughHTTPError(status, headers, bodyBytes, prepared.secrets)
+	evidence := passthroughHTTPErrorWithRequestID(status, headers, bodyBytes, prepared.secrets, requestID)
 	return execution.AttemptResult{
 		DispatchState:     execution.DispatchMaybeSent,
 		ResponseStarted:   true,
@@ -531,25 +533,27 @@ func (r *Runtime) executeNativeHead(
 			return unaryContextFailure(requestContext, preResponse.expired())
 		}
 		preResponse.stop()
+		meta := r.newResponseMeta(spec, prepared.secrets)
 		if outcome.err != nil {
-			return unaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+			return unaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 		}
 		if outcome.response == nil || !validUpstreamStatus(outcome.response.StatusCode) {
 			return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned an invalid response")
 		}
 		headers := responseHeaders(outcome.response.Headers, bifrostContext, false)
+		requestID := meta.ObserveHeaders(headers)
 		if len(outcome.response.Body) > 0 {
-			return startedUnaryFailure(outcome.response.StatusCode, headers, execution.ErrorKindInternal, "HEAD response contained an unexpected body")
+			return startedUnaryFailureWithRequestID(outcome.response.StatusCode, headers, requestID, execution.ErrorKindInternal, "HEAD response contained an unexpected body")
 		}
 		result := execution.AttemptResult{
 			DispatchState:     execution.DispatchMaybeSent,
 			ResponseStarted:   true,
 			StatusCode:        outcome.response.StatusCode,
 			Header:            headers,
-			UpstreamRequestID: upstreamRequestID(headers),
+			UpstreamRequestID: requestID,
 		}
 		if outcome.response.StatusCode < http.StatusOK || outcome.response.StatusCode >= http.StatusMultipleChoices {
-			result.Error = passthroughHTTPError(outcome.response.StatusCode, headers, nil, prepared.secrets)
+			result.Error = passthroughHTTPErrorWithRequestID(outcome.response.StatusCode, headers, nil, prepared.secrets, requestID)
 		}
 		return result
 	case <-callContext.Done():
@@ -595,8 +599,9 @@ func (r *Runtime) executeNativeStream(
 	case <-callContext.Done():
 		return streamContextFailure(requestContext, preResponse.expired(), false, nil, "", "", nil)
 	}
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
-		return streamErrorResult(outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
+		return streamErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
 	}
 	if outcome.stream == nil {
 		return attemptedStreamFailure(execution.ErrorKindInternal, "execution runtime returned no stream")
@@ -613,8 +618,7 @@ func (r *Runtime) executeNativeStream(
 	var errorBody bytes.Buffer
 	firstData := execution.NewFirstResponseSSEObserver(parent)
 	firstEventGate := newNativeFirstSSEEventGate(spec)
-	scrubber := r.responseScrubber(spec)
-	responseRewriter := newNativeSSERewriter(spec, nativeResponseRewrite(spec, scrubber))
+	responseRewriter := newNativeSSERewriter(spec, nativeResponseRewrite(spec, meta.Scrubber()))
 	idleTimer := newIdleTimer(spec.Timeouts.StreamIdle)
 	defer idleTimer.stop()
 	emitReady := func() error {
@@ -674,23 +678,22 @@ func (r *Runtime) executeNativeStream(
 			}
 			if chunk == nil {
 				cancelCall()
-				return nativeStreamRuntimeFailure(bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
+				return nativeStreamRuntimeFailure(meta, bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
 			}
 			if chunk.BifrostError != nil {
 				cancelCall()
-				return streamErrorResult(chunk.BifrostError, bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
+				return streamErrorResultForMeta(meta, chunk.BifrostError, bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
 			}
 			response := chunk.BifrostPassthroughResponse
 			if response == nil || !validUpstreamStatus(response.StatusCode) {
 				cancelCall()
-				return nativeStreamRuntimeFailure(bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
+				return nativeStreamRuntimeFailure(meta, bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
 			}
 			if !responseObserved {
 				responseObserved = true
 				status = response.StatusCode
 				headers = responseHeaders(response.Headers, bifrostContext, true)
-				scrubber.scrubHeaders(headers)
-				requestID = upstreamRequestID(headers)
+				requestID = meta.ObserveHeaders(headers)
 				if status < http.StatusOK || status >= http.StatusMultipleChoices {
 					if err := emitReady(); err != nil {
 						callCancel()
@@ -699,7 +702,7 @@ func (r *Runtime) executeNativeStream(
 				}
 			} else if response.StatusCode != status {
 				cancelCall()
-				return nativeStreamRuntimeFailure(bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
+				return nativeStreamRuntimeFailure(meta, bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
 			}
 
 			if len(response.Body) > 0 {
@@ -746,7 +749,7 @@ func (r *Runtime) executeNativeStream(
 				chunkUsage, err := usageEvidenceFromPassthroughForSpec(spec, response.PassthroughUsage)
 				if err != nil {
 					cancelCall()
-					return nativeStreamRuntimeFailure(bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
+					return nativeStreamRuntimeFailure(meta, bifrostContext, prepared.secrets, started, status, headers, modelObserver.Model, usageEvidence)
 				}
 				if chunkUsage != nil {
 					usageEvidence = cloneUsage(chunkUsage)
@@ -783,6 +786,7 @@ func usageEvidenceFromPassthroughForSpec(
 }
 
 func nativeStreamRuntimeFailure(
+	meta *responseMeta,
 	bifrostContext *schemas.BifrostContext,
 	secrets []string,
 	started bool,
@@ -791,7 +795,7 @@ func nativeStreamRuntimeFailure(
 	model string,
 	usageEvidence *execution.UsageEvidence,
 ) execution.StreamResult {
-	return streamErrorResult(nil, bifrostContext, secrets, started, status, headers, model, usageEvidence)
+	return streamErrorResultForMeta(meta, nil, bifrostContext, secrets, started, status, headers, model, usageEvidence)
 }
 
 func nativeStreamContextFailure(
@@ -912,7 +916,7 @@ func finishNativeStream(
 		Usage:             cloneUsage(usageEvidence),
 	}
 	if status < http.StatusOK || status >= http.StatusMultipleChoices {
-		result.Error = passthroughHTTPError(status, headers, errorBody, secrets)
+		result.Error = passthroughHTTPErrorWithRequestID(status, headers, errorBody, secrets, requestID)
 	}
 	return result
 }

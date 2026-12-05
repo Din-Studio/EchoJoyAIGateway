@@ -1693,3 +1693,18 @@ func TestUnaryProviderSuccessKeepsTokenCountModelContract(t *testing.T) {
 		t.Fatalf("result=%+v", result)
 	}
 }
+
+func TestUpstreamRequestIDUsesStandardHeadersOnly(t *testing.T) {
+	t.Parallel()
+
+	if got := upstreamRequestID(http.Header{"X-Vercel-Id": {"sin1::private"}}); got != "" {
+		t.Fatalf("upstreamRequestID() = %q, want empty for non-standard header", got)
+	}
+	headers := subscriptionResponseHeaders(http.Header{
+		"X-Oai-Request-Id": {"oai-std-1"},
+		"X-Vercel-Id":      {"sin1::private"},
+	}, "application/json")
+	if headers.Get("X-Request-Id") != "oai-std-1" {
+		t.Fatalf("X-Request-Id = %q, want oai-std-1", headers.Get("X-Request-Id"))
+	}
+}

@@ -23,6 +23,7 @@ import (
 	"gpt-load/internal/execution"
 	"gpt-load/internal/execution/responsealias"
 	"gpt-load/internal/execution/responsemodel"
+	"gpt-load/internal/execution/upstreamid"
 	platformredact "gpt-load/internal/platform/redact"
 	"gpt-load/internal/protocol"
 	"gpt-load/internal/reasoning"
@@ -1111,20 +1112,7 @@ func usageEvidence(clientProtocol protocol.Protocol, body []byte) *execution.Usa
 }
 
 func upstreamRequestID(headers http.Header) string {
-	for _, name := range []string{
-		"X-Request-Id",
-		"Request-Id",
-		"Openai-Request-Id",
-		"X-Oai-Request-Id",
-		"Anthropic-Request-Id",
-		"X-Goog-Request-Id",
-		"X-Amzn-Requestid",
-	} {
-		if value := headers.Get(name); value != "" {
-			return value
-		}
-	}
-	return ""
+	return upstreamid.ResolveStandardHeaders(headers)
 }
 
 func withRequestTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

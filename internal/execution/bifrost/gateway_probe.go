@@ -113,7 +113,11 @@ func normalizeGatewayProtocolProbeResult(spec execution.AttemptSpec, result *exe
 		body, err = contentcoding.DecodeLimited(encoding, result.Body, execution.UnaryResponseBodyLimit(spec.ClientProtocol))
 	}
 	if err != nil || !validGatewayProtocolProbeResponse(spec.ClientProtocol, body) {
-		*result = startedUnaryFailure(result.StatusCode, result.Header, execution.ErrorKindProvider, "upstream returned an invalid protocol probe response")
+		requestID := result.UpstreamRequestID
+		if requestID == "" {
+			requestID = upstreamRequestID(result.Header)
+		}
+		*result = startedUnaryFailureWithRequestID(result.StatusCode, result.Header, requestID, execution.ErrorKindProvider, "upstream returned an invalid protocol probe response")
 		result.Error.OriginHint = execution.ErrorOriginUpstream
 		result.UpstreamProtocol = spec.ClientProtocol
 	}
