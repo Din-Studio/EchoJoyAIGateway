@@ -127,6 +127,16 @@ function attemptReceipt(key: 'pricing_receipt' | 'upstream_pricing_receipt') {
 }
 const receipt = computed(() => attemptReceipt('pricing_receipt'))
 const upstreamReceipt = computed(() => attemptReceipt('upstream_pricing_receipt'))
+// 优先展示已提交尝试的上游请求 ID；全失败时回退到最后一次带 ID 的尝试。
+const primaryUpstreamRequestID = computed(() => {
+  const attempts = log.value?.attempts ?? []
+  return (
+    attempts.find((attempt) => attempt.committed && attempt.upstream_request_id)
+      ?.upstream_request_id ??
+    [...attempts].reverse().find((attempt) => attempt.upstream_request_id)?.upstream_request_id ??
+    null
+  )
+})
 function valueName(value: string | null | undefined): string {
   return !value ? '—' : te('logs.values.' + value) ? t('logs.values.' + value) : value
 }
@@ -256,6 +266,13 @@ function decisionRuleLabel(ruleID: string): string {
             <div class="modern-log-request-identity">
               <span>{{ t('logs.columns.request_id') }}</span
               ><AppCopyValue :value="log.request_id" :label="t('logs.copyRequest')" />
+            </div>
+            <div v-if="admin && primaryUpstreamRequestID" class="modern-log-request-identity">
+              <span>{{ t('logs.upstreamRequest') }}</span
+              ><AppCopyValue
+                :value="primaryUpstreamRequestID"
+                :label="t('logs.copyUpstreamRequest')"
+              />
             </div>
             <div class="modern-log-request-identity">
               <span>{{ t('logs.columns.client_ip') }}</span>
@@ -635,6 +652,13 @@ function decisionRuleLabel(ruleID: string): string {
                     <dd>{{ valueName(attempt.effect) }}</dd>
                   </div>
                 </dl>
+                <div v-if="attempt.upstream_request_id" class="modern-log-request-identity">
+                  <span>{{ t('logs.upstreamRequest') }}</span
+                  ><AppCopyValue
+                    :value="attempt.upstream_request_id"
+                    :label="t('logs.copyUpstreamRequest')"
+                  />
+                </div>
                 <details class="modern-log-attempt-extra">
                   <summary>{{ t('logs.moreDiagnostics') }}</summary>
                   <dl class="modern-log-detail-grid">
@@ -692,15 +716,6 @@ function decisionRuleLabel(ruleID: string): string {
                       <dt>{{ t('logs.columns.error_code') }}</dt>
                       <dd>
                         <AppCopyValue :value="attempt.error_code" :label="t('logs.copyError')" />
-                      </dd>
-                    </div>
-                    <div v-if="attempt.upstream_request_id" class="is-wide">
-                      <dt>{{ t('logs.upstreamRequest') }}</dt>
-                      <dd>
-                        <AppCopyValue
-                          :value="attempt.upstream_request_id"
-                          :label="t('logs.copyRequest')"
-                        />
                       </dd>
                     </div>
                     <div v-if="attempt.reasoning" class="is-wide">
