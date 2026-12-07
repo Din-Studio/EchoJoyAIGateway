@@ -33,6 +33,7 @@ func (r *Runtime) executeListModels(
 
 	bifrostContext := r.newSDKContext(callContext, spec, prepared.directKey)
 	setTypedRequestURL(bifrostContext, prepared.typedURL)
+	headersCapture := captureProviderHeaders(bifrostContext)
 	outcomeChannel := make(chan listModelsSDKResult, 1)
 	go func() {
 		response, bifrostError := r.core.ListModelsRequest(bifrostContext, prepared.listModelsRequest)
@@ -47,6 +48,13 @@ func (r *Runtime) executeListModels(
 		}
 	case <-callContext.Done():
 		return unaryContextFailure(requestContext, false)
+	}
+	select {
+	case captured := <-headersCapture:
+		if len(captured) > 0 {
+			bifrostContext.SetValue(schemas.BifrostContextKeyProviderResponseHeaders, captured)
+		}
+	default:
 	}
 	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {

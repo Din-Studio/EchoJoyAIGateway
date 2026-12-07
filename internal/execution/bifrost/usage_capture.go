@@ -1,6 +1,7 @@
 package bifrost
 
 import (
+	"maps"
 	"time"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -11,6 +12,17 @@ import (
 // SDK cancellation can return before the worker publishes its billed terminal.
 // Only immutable usage evidence crosses this attempt-local, one-slot handoff.
 type cancellationUsageKey struct{}
+
+type providerHeadersCaptureKey struct{}
+
+func captureProviderHeaders(ctx *schemas.BifrostContext) <-chan map[string]string {
+	if ctx == nil {
+		return nil
+	}
+	ch := make(chan map[string]string, 1)
+	ctx.SetValue(providerHeadersCaptureKey{}, ch)
+	return ch
+}
 
 type cancellationUsageCapture struct {
 	stream   bool
@@ -51,6 +63,17 @@ func (usageCaptureHook) PreLLMHook(_ *schemas.BifrostContext, req *schemas.Bifro
 	return req, nil, nil
 }
 func (usageCaptureHook) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, failure *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+	if headers, ok := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string); ok && len(headers) > 0 {
+		if resp != nil && resp.ListModelsResponse != nil && len(resp.ListModelsResponse.ExtraFields.ProviderResponseHeaders) == 0 {
+			resp.ListModelsResponse.ExtraFields.ProviderResponseHeaders = maps.Clone(headers)
+		}
+		if capture, ok := ctx.Value(providerHeadersCaptureKey{}).(chan map[string]string); ok {
+			select {
+			case capture <- maps.Clone(headers):
+			default:
+			}
+		}
+	}
 	if enabled, _ := ctx.Value(anthropicUsageCaptureKey).(bool); enabled && resp != nil && resp.ResponsesStreamResponse != nil {
 		ctx.Root().SetValue(schemas.BifrostContextKeyIntegrationType, "anthropic")
 	}
