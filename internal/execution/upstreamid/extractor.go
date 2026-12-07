@@ -57,6 +57,12 @@ type Session struct {
 	primary  string // matched from PrimaryHeaders or standardRequestIDHeaders
 	bodyID   string // matched from BodyPaths
 	fallback string // matched from FallbackHeaders
+
+	sseLine       []byte
+	ssePayload    []byte
+	sseEventBytes int
+	sseAfterCR    bool
+	sseStopped    bool
 }
 
 // NewSession constructs a stateful extractor for a single response boundary.
@@ -154,6 +160,192 @@ func (s *Session) ObserveJSONBody(body []byte) string {
 		}
 	}
 	return s.ID()
+}
+
+// ObserveSSE incrementally scans 2xx SSE chunks for configured BodyPaths when
+// no request ID (including fallback headers) has been resolved yet.
+func (s *Session) ObserveSSE(chunk []byte, eventLimit int) string {
+	if s == nil || s.ID() != "" || len(s.bodyPaths) == 0 || s.sseStopped || len(chunk) == 0 {
+		return s.ID()
+	}
+	if eventLimit <= 0 {
+		eventLimit = 1 << 20
+	}
+	for len(chunk) > 0 && !s.sseStopped && s.ID() == "" {
+		if s.sseAfterCR {
+			s.sseAfterCR = false
+			if chunk[0] == '\n' {
+				chunk = chunk[1:]
+				continue
+			}
+		}
+		end := bytes.IndexAny(chunk, "\r\n")
+		part := chunk
+		if end >= 0 {
+			part = chunk[:end]
+		}
+		s.sseEventBytes += len(part)
+		if s.sseEventBytes > eventLimit {
+			s.sseStopped = true
+			s.sseLine = nil
+			s.ssePayload = nil
+			return s.ID()
+		}
+		s.sseLine = append(s.sseLine, part...)
+		if end < 0 {
+			return s.ID()
+		}
+		s.sseAfterCR = chunk[end] == '\r'
+		chunk = chunk[end+1:]
+		s.observeSSELine()
+		if s.ID() != "" {
+			s.sseLine = nil
+			s.ssePayload = nil
+			return s.ID()
+		}
+	}
+	return s.ID()
+}
+
+// FinishSSE flushes a trailing SSE event at normal stream EOF if no blank line terminated it.
+func (s *Session) FinishSSE() string {
+	if s == nil || s.ID() != "" || len(s.bodyPaths) == 0 || s.sseStopped {
+		return s.ID()
+	}
+	if len(s.sseLine) > 0 {
+		s.observeSSELine()
+	}
+	s.observeSSEEvent()
+	s.sseLine = nil
+	s.ssePayload = nil
+	return s.ID()
+}
+
+func (s *Session) observeSSELine() {
+	if len(s.sseLine) == 0 {
+		s.observeSSEEvent()
+		return
+	}
+	field, value, _ := bytes.Cut(s.sseLine, []byte{':'})
+	value = bytes.TrimPrefix(value, []byte{' '})
+	if bytes.Equal(field, []byte("data")) {
+		s.ssePayload = append(s.ssePayload, value...)
+		s.ssePayload = append(s.ssePayload, '\n')
+	}
+	s.sseLine = s.sseLine[:0]
+	s.sseEventBytes++
+}
+
+func (s *Session) observeSSEEvent() {
+	if len(s.ssePayload) > 0 {
+		payload := s.ssePayload[:len(s.ssePayload)-1]
+		s.ObserveJSONBody(payload)
+	}
+	s.ssePayload = s.ssePayload[:0]
+	s.sseEventBytes = 0
+}
+
+// ObserveBodyPath records a typed/structured unary field if its dot-path is declared in BodyPaths.
+func (s *Session) ObserveBodyPath(path, value string) string {
+	if s == nil || s.primary != "" || s.bodyID != "" || len(s.bodyPaths) == 0 || value == "" {
+		return s.ID()
+	}
+	if !s.hasBodyPath(path) {
+		return s.ID()
+	}
+	if valid, ok := sanitizeCandidate(value, s.secrets); ok {
+		s.bodyID = valid
+	}
+	return s.ID()
+}
+
+// ObserveStreamBodyPath records a typed/structured stream field only when no ID
+// (including fallback headers) has been resolved yet.
+func (s *Session) ObserveStreamBodyPath(path, value string) string {
+	if s == nil || s.ID() != "" {
+		return s.ID()
+	}
+	return s.ObserveBodyPath(path, value)
+}
+
+// ObserveBodyMap extracts the first matching declared BodyPaths string value from a structured map.
+func (s *Session) ObserveBodyMap(fields map[string]any) string {
+	if s == nil || s.primary != "" || s.bodyID != "" || len(s.bodyPaths) == 0 || len(fields) == 0 {
+		return s.ID()
+	}
+	for _, segments := range s.bodyPaths {
+		rawVal, ok := lookupMapPath(fields, segments)
+		if !ok {
+			continue
+		}
+		strVal, ok := rawVal.(string)
+		if !ok {
+			continue
+		}
+		if valid, ok := sanitizeCandidate(strVal, s.secrets); ok {
+			s.bodyID = valid
+			break
+		}
+	}
+	return s.ID()
+}
+
+// ObserveStreamBodyMap extracts a BodyPaths value from a structured stream map only
+// when no ID (including fallback headers) has been resolved yet.
+func (s *Session) ObserveStreamBodyMap(fields map[string]any) string {
+	if s == nil || s.ID() != "" {
+		return s.ID()
+	}
+	return s.ObserveBodyMap(fields)
+}
+
+func (s *Session) hasBodyPath(path string) bool {
+	for _, segments := range s.bodyPaths {
+		if matchBodyPath(segments, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchBodyPath(segments []string, path string) bool {
+	if len(segments) == 0 || path == "" {
+		return false
+	}
+	rest := path
+	for i, seg := range segments {
+		if i == len(segments)-1 {
+			return rest == seg
+		}
+		if !strings.HasPrefix(rest, seg) {
+			return false
+		}
+		rest = rest[len(seg):]
+		if !strings.HasPrefix(rest, ".") {
+			return false
+		}
+		rest = rest[1:]
+	}
+	return false
+}
+
+func lookupMapPath(root map[string]any, segments []string) (any, bool) {
+	current := root
+	for i, seg := range segments {
+		val, ok := current[seg]
+		if !ok {
+			return nil, false
+		}
+		if i == len(segments)-1 {
+			return val, true
+		}
+		next, ok := val.(map[string]any)
+		if !ok || len(next) == 0 {
+			return nil, false
+		}
+		current = next
+	}
+	return nil, false
 }
 
 // ID returns the highest-priority valid ID resolved so far:

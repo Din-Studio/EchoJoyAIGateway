@@ -674,6 +674,9 @@ func (r *Runtime) executeNativeStream(
 					}
 				}
 				modelObserver.FinishSSE()
+				if status >= http.StatusOK && status < http.StatusMultipleChoices {
+					requestID = meta.FinishSSE()
+				}
 				return finishNativeStream(status, headers, requestID, modelObserver.Model, usageEvidence, errorBody.Bytes(), prepared.secrets)
 			}
 			if chunk == nil {
@@ -714,6 +717,7 @@ func (r *Runtime) executeNativeStream(
 					var err error
 					firstData(data)
 					modelObserver.ObserveSSE(data)
+					requestID = meta.ObserveSSE(data, execution.SSEEventLimit(spec.ClientProtocol))
 					data, err = firstEventGate.push(data)
 					if err != nil {
 						cancelCall()

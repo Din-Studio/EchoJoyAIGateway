@@ -347,6 +347,9 @@ func (r *Runtime) executeConvertedResponses(
 	}
 	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
 	requestID := meta.ObserveHeaders(headers)
+	if len(outcome.response.ProviderExtraFields) > 0 {
+		requestID = meta.ObserveBodyMap(outcome.response.ProviderExtraFields)
+	}
 	body, usageEvidence, err := encodeConvertedResponsesResponse(prepared.clientProtocol, bifrostContext, outcome.response)
 	if err != nil {
 		return startedUnaryFailureWithRequestID(http.StatusOK, headers, requestID, execution.ErrorKindInternal, "encode converted response")
@@ -756,6 +759,9 @@ func (r *Runtime) executeConvertedResponsesStream(
 			}
 			var chunkUsage *execution.UsageEvidence
 			if response.Response != nil {
+				if len(response.Response.ProviderExtraFields) > 0 {
+					requestID = meta.ObserveStreamBodyMap(response.Response.ProviderExtraFields)
+				}
 				if response.Response.Model != "" {
 					modelObserver.ObserveModel(response.Response.Model)
 				}
