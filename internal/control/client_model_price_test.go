@@ -2,6 +2,7 @@ package control
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"gpt-load/internal/catalog"
 	"gpt-load/internal/channel"
 	"gpt-load/internal/execution"
 	"gpt-load/internal/platform/config"
@@ -313,5 +315,280 @@ func TestRequestLogDetailReturnsChargeAndUpstreamReceipts(t *testing.T) {
 	if attempt.PricingReceipt.Rule != (rule{ClientModel: "client-model"}) ||
 		attempt.UpstreamPricingReceipt.Rule != (rule{ChannelID: string(channel.OpenAI), ModelID: "upstream-model"}) {
 		t.Fatalf("receipt rules = %+v; body=%s", attempt, recorder.Body.String())
+	}
+}
+
+func TestCreateGroupAutoSeedsClientModelPricesWithTiersAndModes(t *testing.T) {
+	t.Parallel()
+	initControlI18n(t)
+	fixture := newServiceFixture(t)
+
+	snapshot, err := catalog.OfficialSnapshot()
+	if err != nil {
+		t.Fatalf("OfficialSnapshot() error = %v", err)
+	}
+	// 为测验模型追加模式价格，确保基础价、区间价与模式价一并复制到 ClientModelPrice。
+	volc := snapshot.Providers["volcengine"]
+	tiered := volc.Models["doubao-seed-2-0-pro-260215"]
+	tiered.Cost.ModePrices = map[pricing.Mode]pricing.Prices{
+		pricing.ModeFast: {
+			Input:  pricing.Price{NanoUSDPerMillion: 900_000_000, Set: true},
+			Output: pricing.Price{NanoUSDPerMillion: 4_500_000_000, Set: true},
+		},
+	}
+	volc.Models["doubao-seed-2-0-pro-260215"] = tiered
+	snapshot.Providers["volcengine"] = volc
+	fixture.catalogRuntime.Publish(snapshot)
+	mustEnsureInitialPrices(t, fixture)
+
+	created, err := fixture.service.CreateGroup(t.Context(), GroupCreateRequest{
+		Name:           stringPointer("volc-seed"),
+		ChannelID:      channel.Volcengine,
+		ConnectionType: models.ConnectionTypeAPIKey,
+		Priority:       optionalField[int32]{Set: true, Value: 1},
+		Models: optionalGroupModels{
+			Set: true,
+			Values: []GroupModel{
+				{ID: "doubao-seed-2-0-pro-260215"},
+				{ID: "deepseek-v4-flash-ga-260731", Alias: "ds-flash-alias", AliasEnabled: true},
+			},
+		},
+		Credentials: []CredentialEntryInput{{Fields: map[string]string{"api_key": "ark-test-key"}}},
+	})
+	if err != nil {
+		t.Fatalf("CreateGroup() error = %v", err)
+	}
+	if created.GroupID == 0 {
+		t.Fatal("CreateGroup() returned zero GroupID")
+	}
+
+	var clientRows []models.ClientModelPrice
+	if err := fixture.db.Order("client_model ASC").Find(&clientRows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(clientRows) != 2 {
+		t.Fatalf("client_model_prices count = %d, want 2: %#v", len(clientRows), clientRows)
+	}
+
+	var tieredClient models.ClientModelPrice
+	if err := fixture.db.Where("client_model = ?", "doubao-seed-2-0-pro-260215").Take(&tieredClient).Error; err != nil {
+		t.Fatal(err)
+	}
+	var upstreamRow models.ModelPrice
+	if err := fixture.db.Where("channel_id = ? AND model_id = ?", string(channel.Volcengine), "doubao-seed-2-0-pro-260215").Take(&upstreamRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if *tieredClient.InputPriceNanoUSDPerMillionTokens != *upstreamRow.InputPriceNanoUSDPerMillionTokens ||
+		*tieredClient.OutputPriceNanoUSDPerMillionTokens != *upstreamRow.OutputPriceNanoUSDPerMillionTokens ||
+		*tieredClient.CacheReadPriceNanoUSDPerMillionTokens != *upstreamRow.CacheReadPriceNanoUSDPerMillionTokens ||
+		string(tieredClient.ContextPriceTiers) != string(upstreamRow.ContextPriceTiers) ||
+		string(tieredClient.ModePriceSchedules) != string(upstreamRow.ModePriceSchedules) {
+		t.Fatalf("seeded client price mismatch:\nclient=%+v\nupstream=%+v", tieredClient, upstreamRow)
+	}
+
+	// 验证已立即发布到内存价格表（含区间阶梯价）。
+	tierQuote, _ := fixture.priceRuntime.Load().QuoteClientModel(
+		"doubao-seed-2-0-pro-260215",
+		usage.Result{State: usage.StateComplete, Tokens: usage.Tokens{UncachedInput: 40_000}},
+		pricing.ModeStandard,
+		pricing.DefaultPriceMultiplier,
+	)
+	if tierQuote.State != pricing.CostStatePriced || tierQuote.EstimatedCostNanoUSD != 28_499_200 {
+		t.Fatalf("unexpected 40k tiered client quote = %+v", tierQuote)
+	}
+	var aliasClient models.ClientModelPrice
+	if err := fixture.db.Where("client_model = ?", "ds-flash-alias").Take(&aliasClient).Error; err != nil {
+		t.Fatalf("expected seeded alias client model ds-flash-alias: %v", err)
+	}
+	// ContextTiers 优先于模式价格表；低于 32k 阈值时才命中 fast 模式价格。
+	fastQuote, _ := fixture.priceRuntime.Load().QuoteClientModel(
+		"doubao-seed-2-0-pro-260215",
+		usage.Result{State: usage.StateComplete, Tokens: usage.Tokens{UncachedInput: 10_000}},
+		pricing.ModeFast,
+		pricing.DefaultPriceMultiplier,
+	)
+	if fastQuote.EstimatedCostNanoUSD != 9_000_000 {
+		t.Fatalf("unexpected fast mode client quote = %+v", fastQuote)
+	}
+}
+
+func TestUpdateGroupModelsAutoSeedsAndPreservesExistingAndTakesFirstUpstream(t *testing.T) {
+	t.Parallel()
+	fixture, engine, _ := newModelPriceHTTPFixture(t, false)
+
+	// 预先为已存在的上游和未配置的客户端模型准备价格数据。
+	snapshot := &catalog.Snapshot{
+		Providers: map[string]catalog.Provider{
+			"openai": {
+				ID: "openai", Name: "OpenAI",
+				Models: map[string]catalog.Model{
+					"m-first": {
+						ID: "m-first", Name: "M First",
+						Cost: &catalog.ModelCost{
+							Prices: pricing.Prices{
+								Input:  pricing.Price{NanoUSDPerMillion: 1_000_000_000, Set: true},
+								Output: pricing.Price{NanoUSDPerMillion: 2_000_000_000, Set: true},
+							},
+						},
+					},
+					"m-second": {
+						ID: "m-second", Name: "M Second",
+						Cost: &catalog.ModelCost{
+							Prices: pricing.Prices{
+								Input:  pricing.Price{NanoUSDPerMillion: 9_000_000_000, Set: true},
+								Output: pricing.Price{NanoUSDPerMillion: 9_000_000_000, Set: true},
+							},
+						},
+					},
+					"m-added": {
+						ID: "m-added", Name: "M Added",
+						Cost: &catalog.ModelCost{
+							Prices: pricing.Prices{
+								Input: pricing.Price{NanoUSDPerMillion: 3_000_000_000, Set: true},
+							},
+							ContextTiers: []pricing.ContextTier{
+								{
+									InputThresholdTokens: 32_000,
+									Prices: pricing.Prices{
+										Input: pricing.Price{NanoUSDPerMillion: 6_000_000_000, Set: true},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	fixture.catalogRuntime.Publish(snapshot)
+	// 先建一个已有但故意未定统一价的客户端模型 old-unpriced。
+	existingGroup := createPriceTestGroup(t, fixture.db, models.Group{
+		Name: "existing-openai", ChannelID: string(channel.OpenAI),
+		Models: models.JSON(`[{"id":"old-unpriced"}]`), Overrides: models.JSON(`{}`), Enabled: true,
+	})
+	mustEnsureInitialPrices(t, fixture)
+
+	// 1. UpdateGroupModels：保留 old-unpriced 不补价，新增 shared-new 取首个上游 m-first（而非 m-second），
+	// 新增 m-added 带阶梯价，新增 no-price-first（首个 m-noprice 无价，即使 m-second 同别名有价也跳过）。
+	_, err := fixture.service.UpdateGroupModels(t.Context(), existingGroup.ID, GroupModelsUpdateRequest{
+		Models: optionalGroupModels{
+			Set: true,
+			Values: []GroupModel{
+				{ID: "old-unpriced"},
+				{ID: "m-first", Alias: "shared-new", AliasEnabled: true},
+				{ID: "m-second", Alias: "shared-new", AliasEnabled: true},
+				{ID: "m-added"},
+				{ID: "m-noprice", Alias: "no-price-first", AliasEnabled: true},
+				{ID: "m-second", Alias: "no-price-first", AliasEnabled: true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateGroupModels() error = %v", err)
+	}
+
+	var count int64
+	if err := fixture.db.Model(&models.ClientModelPrice{}).Where("client_model = ?", "old-unpriced").Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("old-unpriced should stay unpriced, count=%d err=%v", count, err)
+	}
+	if err := fixture.db.Model(&models.ClientModelPrice{}).Where("client_model = ?", "no-price-first").Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("no-price-first should stay unpriced when first upstream has no price, count=%d err=%v", count, err)
+	}
+
+	var sharedRow models.ClientModelPrice
+	if err := fixture.db.Where("client_model = ?", "shared-new").Take(&sharedRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if *sharedRow.InputPriceNanoUSDPerMillionTokens != 1_000_000_000 || *sharedRow.OutputPriceNanoUSDPerMillionTokens != 2_000_000_000 {
+		t.Fatalf("shared-new took wrong upstream price: %+v", sharedRow)
+	}
+
+	// 2. 新分组加入已有 client_model（shared-new）与 old-unpriced，均不覆盖也不回填；
+	// 修改上游价格后，ClientModelPrice 保持独立不变。
+	if _, err := fixture.service.CreateGroup(t.Context(), GroupCreateRequest{
+		Name:           stringPointer("second-group"),
+		ChannelID:      channel.OpenAI,
+		ConnectionType: models.ConnectionTypeAPIKey,
+		Priority:       optionalField[int32]{Set: true, Value: 2},
+		Models: optionalGroupModels{
+			Set: true,
+			Values: []GroupModel{
+				{ID: "m-second", Alias: "shared-new", AliasEnabled: true},
+				{ID: "m-added", Alias: "old-unpriced", AliasEnabled: true},
+			},
+		},
+		ConfirmSameTarget: true,
+		Credentials:       []CredentialEntryInput{{Fields: map[string]string{"api_key": "sk-second"}}},
+	}); err != nil {
+		t.Fatalf("CreateGroup(second-group) error = %v", err)
+	}
+
+	// 确认 shared-new 仍是 1 USD，old-unpriced 仍未定价。
+	if err := fixture.db.Where("client_model = ?", "shared-new").Take(&sharedRow).Error; err != nil {
+		t.Fatal(err)
+	}
+	if *sharedRow.InputPriceNanoUSDPerMillionTokens != 1_000_000_000 {
+		t.Fatalf("shared-new was overwritten: %+v", sharedRow)
+	}
+	if err := fixture.db.Model(&models.ClientModelPrice{}).Where("client_model = ?", "old-unpriced").Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("old-unpriced was backfilled by second group: count=%d err=%v", count, err)
+	}
+
+	// 修改上游 m-added 价格，确认已自动同步出的 ClientModelPrice（m-added）不受影响。
+	var upstreamAdded models.ModelPrice
+	if err := fixture.db.Where("channel_id = ? AND model_id = ?", string(channel.OpenAI), "m-added").Take(&upstreamAdded).Error; err != nil {
+		t.Fatal(err)
+	}
+	resp := serveModelPriceHTTPRequest(
+		engine,
+		http.MethodPut,
+		fmt.Sprintf("/api/model-prices/%d", upstreamAdded.ID),
+		`{"input":"77","output":null,"cache_read":null,"cache_write":null,"context_tiers":[],"mode_schedules":{},"confirm_unpriced":false}`,
+		authTestKey,
+	)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("UpdateModelPrice() = %d %s", resp.Code, resp.Body.String())
+	}
+	var clientAdded models.ClientModelPrice
+	if err := fixture.db.Where("client_model = ?", "m-added").Take(&clientAdded).Error; err != nil {
+		t.Fatal(err)
+	}
+	if *clientAdded.InputPriceNanoUSDPerMillionTokens != 3_000_000_000 || len(clientAdded.ContextPriceTiers) == 0 {
+		t.Fatalf("client m-added changed after upstream update: %+v", clientAdded)
+	}
+}
+
+func TestCreateGroupIdempotentAutoSeedsClientModelPrices(t *testing.T) {
+	t.Parallel()
+	initControlI18n(t)
+	fixture := newServiceFixture(t)
+	snapshot, err := catalog.OfficialSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.catalogRuntime.Publish(snapshot)
+	mustEnsureInitialPrices(t, fixture)
+
+	created, err := fixture.service.CreateGroupIdempotent(t.Context(), "00000000-0000-4000-8000-000000000123", GroupCreateRequest{
+		Name:           stringPointer("idem-volc"),
+		ChannelID:      channel.Volcengine,
+		ConnectionType: models.ConnectionTypeAPIKey,
+		Priority:       optionalField[int32]{Set: true, Value: 1},
+		Models:         optionalGroupModels{Set: true, Values: []GroupModel{{ID: "deepseek-v4-flash-ga-260731"}}},
+		Credentials:    []CredentialEntryInput{{Fields: map[string]string{"api_key": "ark-idem-key"}}},
+	})
+	if err != nil {
+		t.Fatalf("CreateGroupIdempotent() error = %v", err)
+	}
+	if created.GroupID == 0 {
+		t.Fatal("expected created group")
+	}
+
+	var clientRow models.ClientModelPrice
+	if err := fixture.db.Where("client_model = ?", "deepseek-v4-flash-ga-260731").Take(&clientRow).Error; err != nil {
+		t.Fatalf("expected seeded client model price: %v", err)
+	}
+	if *clientRow.InputPriceNanoUSDPerMillionTokens != 445_300_000 {
+		t.Fatalf("unexpected seeded input price = %d", *clientRow.InputPriceNanoUSDPerMillionTokens)
 	}
 }

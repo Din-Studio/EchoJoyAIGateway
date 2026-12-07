@@ -7,6 +7,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"gpt-load/internal/catalog"
 	app_errors "gpt-load/internal/platform/errors"
 	"gpt-load/internal/pricing"
 	"gpt-load/internal/storage/models"
@@ -111,7 +112,7 @@ func (s *Service) UpdateGroupModels(
 	}
 
 	modelIDsChanged := false
-	_, err = s.writeGroupConfig(ctx, func(tx *gorm.DB) error {
+	_, err = s.writeGroupConfigWithCatalog(ctx, func(tx *gorm.DB, catalogSnapshot *catalog.Snapshot) error {
 		group, err := loadGroupRow(tx, groupID)
 		if err != nil {
 			return err
@@ -128,6 +129,10 @@ func (s *Service) UpdateGroupModels(
 		group.Models = models.JSON(encoded)
 		if err := validateGroupRowCandidate(ctx, tx, group, s.channelRegistry); err != nil {
 			return app_errors.ErrValidation
+		}
+		addedModels := newlyAddedClientGroupModels(previous, normalized)
+		if err := seedNewClientModelPricesBeforeGroupWrite(tx, catalogSnapshot, group.ChannelID, addedModels); err != nil {
+			return err
 		}
 		if err := tx.Model(&models.Group{}).
 			Where("id = ?", groupID).
@@ -170,4 +175,27 @@ func sameGroupModelIDs(left, right []GroupModel) bool {
 		}
 	}
 	return true
+}
+
+func newlyAddedClientGroupModels(previous, incoming []GroupModel) []GroupModel {
+	if len(incoming) == 0 {
+		return nil
+	}
+	existing := make(map[string]struct{}, len(previous))
+	for _, model := range previous {
+		if name := model.clientModelName(); name != "" {
+			existing[name] = struct{}{}
+		}
+	}
+	added := make([]GroupModel, 0, len(incoming))
+	for _, model := range incoming {
+		name := model.clientModelName()
+		if name == "" {
+			continue
+		}
+		if _, exists := existing[name]; !exists {
+			added = append(added, model)
+		}
+	}
+	return added
 }
