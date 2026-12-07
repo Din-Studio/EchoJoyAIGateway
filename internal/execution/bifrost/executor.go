@@ -170,6 +170,9 @@ func (r *Runtime) Execute(parent context.Context, spec execution.AttemptSpec) (r
 	}
 	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
 	requestID := meta.ObserveHeaders(headers)
+	if prepared.upstreamProtocol == protocol.Gemini && outcome.response.ID != "" {
+		requestID = meta.ObserveBodyPath("responseId", outcome.response.ID)
+	}
 	body, usageEvidence, err := encodeChatResponse(outcome.response)
 	if err != nil {
 		return startedUnaryFailureWithRequestID(
@@ -364,6 +367,9 @@ func (r *Runtime) ExecuteStream(
 
 			response := chunk.BifrostChatResponse
 			captureAppliedReasoning(&response.ExtraFields.RawRequest, &appliedReasoning)
+			if prepared.upstreamProtocol == protocol.Gemini && response.ID != "" {
+				requestID = meta.ObserveStreamBodyPath("responseId", response.ID)
+			}
 			if response.Model != "" {
 				modelObserver.ObserveModel(response.Model)
 			}

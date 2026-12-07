@@ -49,6 +49,54 @@ func (m *responseMeta) ObserveJSONBody(body []byte) string {
 	return m.session.ObserveJSONBody(body)
 }
 
+// ObserveSSE inspects 2xx SSE chunks when no header ID was captured.
+func (m *responseMeta) ObserveSSE(chunk []byte, eventLimit int) string {
+	if m == nil {
+		return ""
+	}
+	return m.session.ObserveSSE(chunk, eventLimit)
+}
+
+// FinishSSE flushes any trailing SSE event at normal stream EOF.
+func (m *responseMeta) FinishSSE() string {
+	if m == nil {
+		return ""
+	}
+	return m.session.FinishSSE()
+}
+
+// ObserveBodyPath records a typed unary field declared in the channel's BodyPaths.
+func (m *responseMeta) ObserveBodyPath(path, value string) string {
+	if m == nil {
+		return ""
+	}
+	return m.session.ObserveBodyPath(path, value)
+}
+
+// ObserveStreamBodyPath records a typed stream field declared in BodyPaths when no header ID matched.
+func (m *responseMeta) ObserveStreamBodyPath(path, value string) string {
+	if m == nil {
+		return ""
+	}
+	return m.session.ObserveStreamBodyPath(path, value)
+}
+
+// ObserveBodyMap extracts a declared BodyPaths field from ProviderExtraFields.
+func (m *responseMeta) ObserveBodyMap(fields map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	return m.session.ObserveBodyMap(fields)
+}
+
+// ObserveStreamBodyMap extracts a declared BodyPaths field from stream ProviderExtraFields.
+func (m *responseMeta) ObserveStreamBodyMap(fields map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	return m.session.ObserveStreamBodyMap(fields)
+}
+
 // RequestID returns the highest-priority valid upstream request ID observed so far.
 func (m *responseMeta) RequestID() string {
 	if m == nil {
