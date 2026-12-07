@@ -48,27 +48,29 @@ func (r *Runtime) executeListModels(
 	case <-callContext.Done():
 		return unaryContextFailure(requestContext, false)
 	}
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
-		return unaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		return unaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 	}
-	if failure := largeUnaryResponseFailure(bifrostContext); failure != nil {
+	if failure := largeUnaryResponseFailureForMeta(meta, bifrostContext); failure != nil {
 		return *failure
 	}
 	if outcome.response == nil {
 		return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned no model list")
 	}
+	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
+	requestID := meta.ObserveHeaders(headers)
 	body, err := encodeListModelsResponse(prepared.clientProtocol, prepared.provider, outcome.response)
 	if err != nil {
-		return startedUnaryFailure(http.StatusOK, responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false), execution.ErrorKindInternal, "encode model list")
+		return startedUnaryFailureWithRequestID(http.StatusOK, headers, requestID, execution.ErrorKindInternal, "encode model list")
 	}
-	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
 	return execution.AttemptResult{
 		DispatchState:     execution.DispatchMaybeSent,
 		ResponseStarted:   true,
 		StatusCode:        http.StatusOK,
 		Header:            headers,
 		Body:              body,
-		UpstreamRequestID: upstreamRequestID(headers),
+		UpstreamRequestID: requestID,
 	}
 }
 

@@ -1988,3 +1988,51 @@ func TestExecutionForwarderObservesDecodedModelWithoutReplacingExecutorEvidence(
 		})
 	}
 }
+
+func TestExecutionForwarderUncommittedStreamPrefersTerminalUpstreamRequestID(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name       string
+		readyID    string
+		terminalID string
+		wantID     string
+	}{
+		{name: "keeps_non_empty_terminal", readyID: "req_ready", terminalID: "gen_terminal", wantID: "gen_terminal"},
+		{name: "backfills_from_ready_when_empty", readyID: "req_ready", terminalID: "", wantID: "req_ready"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executor := fakeExecutionExecutor{stream: func(
+				_ context.Context,
+				_ execution.AttemptSpec,
+				sink execution.StreamSink,
+			) execution.StreamResult {
+				_ = sink(execution.StreamEvent{
+					Sequence:          1,
+					Kind:              execution.StreamEventReady,
+					StatusCode:        http.StatusTooManyRequests,
+					Header:            http.Header{"Content-Type": {"application/json"}},
+					UpstreamRequestID: test.readyID,
+				})
+				return execution.StreamResult{
+					DispatchState:     execution.DispatchMaybeSent,
+					ResponseStarted:   true,
+					StatusCode:        http.StatusTooManyRequests,
+					Header:            http.Header{"Content-Type": {"application/json"}},
+					UpstreamRequestID: test.terminalID,
+					Error: &execution.ErrorEvidence{
+						Kind:       execution.ErrorKindHTTP,
+						StatusCode: http.StatusTooManyRequests,
+						Summary:    "rate limited",
+						RequestID:  test.terminalID,
+					},
+				}
+			}}
+			recorder := httptest.NewRecorder()
+			result := NewExecutionForwarder(executor).ForwardStream(context.Background(), executionForwardInput(), recorder)
+			if result.Committed || result.UpstreamRequestID != test.wantID {
+				t.Fatalf("UpstreamRequestID = %q, want %q (result=%+v)", result.UpstreamRequestID, test.wantID, result)
+			}
+		})
+	}
+}

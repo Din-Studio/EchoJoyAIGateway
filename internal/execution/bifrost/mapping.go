@@ -17,6 +17,7 @@ import (
 
 	"gpt-load/internal/dialect"
 	"gpt-load/internal/execution"
+	"gpt-load/internal/execution/upstreamid"
 	platformheader "gpt-load/internal/platform/httpheader"
 	platformredact "gpt-load/internal/platform/redact"
 	"gpt-load/internal/usage"
@@ -297,10 +298,13 @@ func unsafeProviderResponseHeader(
 }
 
 func passthroughHTTPError(status int, headers http.Header, body []byte, secrets []string) *execution.ErrorEvidence {
+	return passthroughHTTPErrorWithRequestID(status, headers, body, secrets, upstreamid.ResolveStandardHeaders(headers, secrets...))
+}
+
+func passthroughHTTPErrorWithRequestID(status int, headers http.Header, body []byte, secrets []string, requestID string) *execution.ErrorEvidence {
 	typeValue, codeValue := openAIErrorTypeCode(body)
 	typeValue = sanitizeEvidenceValue(typeValue, secrets)
 	codeValue = sanitizeEvidenceValue(codeValue, secrets)
-	requestID := upstreamRequestID(headers)
 	evidence := &execution.ErrorEvidence{
 		Kind:       execution.ErrorKindHTTP,
 		Hint:       failureHintFromHTTP(status, body),
@@ -500,13 +504,7 @@ func evidenceHeaders(headers http.Header) http.Header {
 }
 
 func upstreamRequestID(headers http.Header) string {
-	if headers == nil {
-		return ""
-	}
-	if value := headers.Get("X-Request-Id"); value != "" {
-		return value
-	}
-	return headers.Get("Request-Id")
+	return upstreamid.ResolveStandardHeaders(headers)
 }
 
 func retryAfter(headers http.Header) time.Duration {
@@ -527,7 +525,19 @@ func retryAfter(headers http.Header) time.Duration {
 }
 
 func unaryErrorResult(bifrostError *schemas.BifrostError, bifrostContext *schemas.BifrostContext, secrets []string) execution.AttemptResult {
+	return unaryErrorResultForMeta(nil, bifrostError, bifrostContext, secrets)
+}
+
+func unaryErrorResultForMeta(
+	meta *responseMeta,
+	bifrostError *schemas.BifrostError,
+	bifrostContext *schemas.BifrostContext,
+	secrets []string,
+) execution.AttemptResult {
 	headers := responseHeaders(nil, bifrostContext, false)
+	if meta != nil {
+		meta.ObserveHeaders(headers)
+	}
 	evidence, started, status := errorEvidence(bifrostError, bifrostContext, secrets, false, 0, headers, false)
 	result := execution.AttemptResult{
 		DispatchState:     sdkErrorDispatchState(bifrostError, started),
@@ -539,9 +549,20 @@ func unaryErrorResult(bifrostError *schemas.BifrostError, bifrostContext *schema
 		Error:             evidence,
 	}
 	if started {
+		requestID := ""
+		if meta != nil {
+			requestID = meta.RequestID()
+		} else {
+			requestID = upstreamid.ResolveStandardHeaders(headers, secrets...)
+		}
+		if evidence != nil {
+			evidence.RequestID = requestID
+		}
 		result.Header = headers
-		result.UpstreamRequestID = upstreamRequestID(headers)
+		result.UpstreamRequestID = requestID
 		result.Body = encodeSafeErrorBody(evidence)
+	} else if evidence != nil {
+		evidence.RequestID = ""
 	}
 	return result
 }
@@ -551,7 +572,16 @@ func convertedUnaryErrorResult(
 	bifrostContext *schemas.BifrostContext,
 	secrets []string,
 ) execution.AttemptResult {
-	result := unaryErrorResult(bifrostError, bifrostContext, secrets)
+	return convertedUnaryErrorResultForMeta(nil, bifrostError, bifrostContext, secrets)
+}
+
+func convertedUnaryErrorResultForMeta(
+	meta *responseMeta,
+	bifrostError *schemas.BifrostError,
+	bifrostContext *schemas.BifrostContext,
+	secrets []string,
+) execution.AttemptResult {
+	result := unaryErrorResultForMeta(meta, bifrostError, bifrostContext, secrets)
 	if convertedSDKPreflightFailure(bifrostError, result.ResponseStarted) {
 		if bifrostError.ExtraFields.BilledUsage == nil {
 			result.DispatchState = execution.DispatchNotSent
@@ -571,9 +601,26 @@ func streamErrorResult(
 	model string,
 	usageEvidence *execution.UsageEvidence,
 ) execution.StreamResult {
+	return streamErrorResultForMeta(nil, bifrostError, bifrostContext, secrets, alreadyStarted, initialStatus, headers, model, usageEvidence)
+}
+
+func streamErrorResultForMeta(
+	meta *responseMeta,
+	bifrostError *schemas.BifrostError,
+	bifrostContext *schemas.BifrostContext,
+	secrets []string,
+	alreadyStarted bool,
+	initialStatus int,
+	headers http.Header,
+	model string,
+	usageEvidence *execution.UsageEvidence,
+) execution.StreamResult {
 	bifrostError = restoreStreamErrorStatus(bifrostContext, bifrostError)
 	if headers == nil {
 		headers = responseHeaders(nil, bifrostContext, true)
+	}
+	if meta != nil {
+		meta.ObserveHeaders(headers)
 	}
 	evidence, started, status := errorEvidence(bifrostError, bifrostContext, secrets, alreadyStarted, initialStatus, headers, true)
 	result := execution.StreamResult{
@@ -583,10 +630,21 @@ func streamErrorResult(
 		Error:         evidence,
 	}
 	if started {
+		requestID := ""
+		if meta != nil {
+			requestID = meta.RequestID()
+		} else {
+			requestID = upstreamid.ResolveStandardHeaders(headers, secrets...)
+		}
+		if evidence != nil {
+			evidence.RequestID = requestID
+		}
 		result.ResponseStarted = true
 		result.StatusCode = status
 		result.Header = headers.Clone()
-		result.UpstreamRequestID = upstreamRequestID(headers)
+		result.UpstreamRequestID = requestID
+	} else if evidence != nil {
+		evidence.RequestID = ""
 	}
 	return result
 }
@@ -614,7 +672,32 @@ func convertedStreamErrorResult(
 	model string,
 	usageEvidence *execution.UsageEvidence,
 ) execution.StreamResult {
-	result := streamErrorResult(
+	return convertedStreamErrorResultForMeta(
+		nil,
+		bifrostError,
+		bifrostContext,
+		secrets,
+		alreadyStarted,
+		initialStatus,
+		headers,
+		model,
+		usageEvidence,
+	)
+}
+
+func convertedStreamErrorResultForMeta(
+	meta *responseMeta,
+	bifrostError *schemas.BifrostError,
+	bifrostContext *schemas.BifrostContext,
+	secrets []string,
+	alreadyStarted bool,
+	initialStatus int,
+	headers http.Header,
+	model string,
+	usageEvidence *execution.UsageEvidence,
+) execution.StreamResult {
+	result := streamErrorResultForMeta(
+		meta,
 		bifrostError,
 		bifrostContext,
 		secrets,
@@ -958,7 +1041,10 @@ func attemptedUnaryFailure(kind execution.ErrorKind, summary string) execution.A
 }
 
 func startedUnaryFailure(status int, headers http.Header, kind execution.ErrorKind, summary string) execution.AttemptResult {
-	requestID := upstreamRequestID(headers)
+	return startedUnaryFailureWithRequestID(status, headers, upstreamRequestID(headers), kind, summary)
+}
+
+func startedUnaryFailureWithRequestID(status int, headers http.Header, requestID string, kind execution.ErrorKind, summary string) execution.AttemptResult {
 	return execution.AttemptResult{
 		DispatchState:     execution.DispatchMaybeSent,
 		ResponseStarted:   true,

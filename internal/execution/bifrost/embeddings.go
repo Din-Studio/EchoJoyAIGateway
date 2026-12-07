@@ -157,14 +157,16 @@ func (r *Runtime) executeEmbedding(
 	case <-callContext.Done():
 		return unaryContextFailure(requestContext, false)
 	}
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
-		result := unaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		result := unaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 		clearEmbeddingErrorRaw(outcome.err)
 		return result
 	}
 	var materializedHeaders http.Header
 	if large, _ := bifrostContext.Value(schemas.BifrostContextKeyLargeResponseMode).(bool); large {
 		materializedHeaders = responseHeaders(nil, bifrostContext, false)
+		meta.ObserveHeaders(materializedHeaders)
 		body, tooLarge, materializeErr := materializeEmbeddingLargeResponse(
 			bifrostContext,
 			r.unaryResponseBodyLimit(spec),
@@ -173,17 +175,19 @@ func (r *Runtime) executeEmbedding(
 			return unaryContextFailure(requestContext, false)
 		}
 		if tooLarge {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindInternal,
 				"upstream response exceeds size limit",
 			)
 		}
 		if materializeErr != nil {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindProvider,
 				"read upstream Embeddings response",
 			)
@@ -194,18 +198,20 @@ func (r *Runtime) executeEmbedding(
 			len(body),
 		)
 		if headerErr != nil {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindProvider,
 				"unsupported Embeddings response encoding",
 			)
 		}
 		decoded, err := materializedEmbeddingResponse(body)
 		if err != nil {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindProvider,
 				"decode upstream Embeddings response",
 			)
@@ -219,13 +225,13 @@ func (r *Runtime) executeEmbedding(
 	headers := materializedHeaders
 	if headers == nil {
 		headers = responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
+		meta.ObserveHeaders(headers)
 	}
-	scrubber := r.responseScrubber(spec)
-	scrubber.scrubHeaders(headers)
 	if !ok {
-		return startedUnaryFailure(
+		return startedUnaryFailureWithRequestID(
 			http.StatusOK,
 			headers,
+			meta.RequestID(),
 			execution.ErrorKindInternal,
 			"execution runtime returned no raw Embeddings response",
 		)
@@ -234,18 +240,22 @@ func (r *Runtime) executeEmbedding(
 	// alias projection and gateway processing.
 	outcome.response.Data = nil
 	if spec.Operation == execution.OperationProbe && !validEmbeddingProbeResponse(body) {
-		return startedUnaryFailure(
+		return startedUnaryFailureWithRequestID(
 			http.StatusOK,
 			headers,
+			meta.RequestID(),
 			execution.ErrorKindProvider,
 			"upstream returned an invalid Embeddings probe response",
 		)
 	}
+	if headers.Get("Content-Encoding") == "" {
+		meta.ObserveJSONBody(body)
+	}
 	model := openAIResponseModel(body, "")
-	if rewrite := nativeResponseRewrite(spec, scrubber); spec.Operation != execution.OperationProbe && rewrite != nil {
+	if rewrite := nativeResponseRewrite(spec, meta.Scrubber()); spec.Operation != execution.OperationProbe && rewrite != nil {
 		rewritten, err := rewrite(body)
 		if err != nil {
-			return startedUnaryFailure(http.StatusOK, headers, execution.ErrorKindInternal, "rewrite Embeddings response")
+			return startedUnaryFailureWithRequestID(http.StatusOK, headers, meta.RequestID(), execution.ErrorKindInternal, "rewrite Embeddings response")
 		}
 		if !bytes.Equal(rewritten, body) {
 			httpheader.StripRepresentationMetadata(headers)
@@ -259,7 +269,7 @@ func (r *Runtime) executeEmbedding(
 		Header:            headers,
 		Body:              body,
 		Model:             model,
-		UpstreamRequestID: upstreamRequestID(headers),
+		UpstreamRequestID: meta.RequestID(),
 	}
 }
 

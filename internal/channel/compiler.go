@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode"
+
+	"golang.org/x/net/http/httpguts"
 
 	"gpt-load/internal/channel/spec"
 	"gpt-load/internal/execution"
+	platformheader "gpt-load/internal/platform/httpheader"
 	"gpt-load/internal/protocol"
 )
 
@@ -161,6 +165,10 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 	if err != nil {
 		return definition{}, err
 	}
+	upstreamRequestID, err := compileUpstreamRequestID(id, source.UpstreamRequestID)
+	if err != nil {
+		return definition{}, err
+	}
 
 	fixedBaseURL := ""
 	var fixedTargetConfig json.RawMessage
@@ -216,6 +224,7 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 		connection:              cloneConnection(source.Connection),
 		capabilities:            cloneCapabilityBindings(source.Capabilities),
 		responseScrub:           responseScrub,
+		upstreamRequestID:       upstreamRequestID,
 		endpointPolicy:          source.Provider.EndpointPolicy,
 		fixedBaseURL:            fixedBaseURL,
 		fixedTargetConfig:       fixedTargetConfig,
@@ -613,6 +622,62 @@ func cloneResponseScrub(source spec.ResponseScrub) spec.ResponseScrub {
 		AnyKeys:        append([]string(nil), source.AnyKeys...),
 		UsageKeys:      append([]string(nil), source.UsageKeys...),
 		HeaderPrefixes: append([]string(nil), source.HeaderPrefixes...),
+	}
+}
+
+func compileUpstreamRequestID(channelID string, source spec.UpstreamRequestID) (spec.UpstreamRequestID, error) {
+	if err := validateUpstreamRequestIDHeaders(channelID, "primary_headers", source.PrimaryHeaders); err != nil {
+		return spec.UpstreamRequestID{}, err
+	}
+	if err := validateUpstreamRequestIDHeaders(channelID, "fallback_headers", source.FallbackHeaders); err != nil {
+		return spec.UpstreamRequestID{}, err
+	}
+	seenPaths := make(map[string]struct{}, len(source.BodyPaths))
+	for _, path := range source.BodyPaths {
+		if strings.TrimSpace(path) == "" || strings.TrimSpace(path) != path || containsControlRune(path) {
+			return spec.UpstreamRequestID{}, fmt.Errorf("channel %q has invalid upstream request ID body path %q", channelID, path)
+		}
+		if _, duplicate := seenPaths[path]; duplicate {
+			return spec.UpstreamRequestID{}, fmt.Errorf("channel %q has duplicate upstream request ID body path %q", channelID, path)
+		}
+		seenPaths[path] = struct{}{}
+		segments := strings.Split(path, ".")
+		for _, segment := range segments {
+			if segment == "" || strings.IndexFunc(segment, func(r rune) bool {
+				return unicode.IsSpace(r) || unicode.IsControl(r)
+			}) >= 0 {
+				return spec.UpstreamRequestID{}, fmt.Errorf("channel %q has invalid upstream request ID body path %q", channelID, path)
+			}
+		}
+	}
+	return cloneUpstreamRequestID(source), nil
+}
+
+func validateUpstreamRequestIDHeaders(channelID, field string, values []string) error {
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if value == "" || strings.TrimSpace(value) != value || containsControlRune(value) ||
+			!httpguts.ValidHeaderFieldName(value) || platformheader.IsCredentialName(value) {
+			return fmt.Errorf("channel %q has invalid upstream request ID %s entry %q", channelID, field, value)
+		}
+		lowered := strings.ToLower(value)
+		if _, duplicate := seen[lowered]; duplicate {
+			return fmt.Errorf("channel %q has duplicate upstream request ID %s entry %q", channelID, field, value)
+		}
+		seen[lowered] = struct{}{}
+	}
+	return nil
+}
+
+func containsControlRune(value string) bool {
+	return strings.IndexFunc(value, unicode.IsControl) >= 0
+}
+
+func cloneUpstreamRequestID(source spec.UpstreamRequestID) spec.UpstreamRequestID {
+	return spec.UpstreamRequestID{
+		PrimaryHeaders:  append([]string(nil), source.PrimaryHeaders...),
+		BodyPaths:       append([]string(nil), source.BodyPaths...),
+		FallbackHeaders: append([]string(nil), source.FallbackHeaders...),
 	}
 }
 

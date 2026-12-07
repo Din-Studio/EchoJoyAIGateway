@@ -155,7 +155,11 @@ func normalizeDecisionsAttemptResult(spec execution.AttemptSpec, result *executi
 		}
 	}
 	knownUsage := result.Usage
-	*result = startedUnaryFailure(result.StatusCode, result.Header, execution.ErrorKindInternal, "upstream returned an invalid decisions probe response")
+	requestID := result.UpstreamRequestID
+	if requestID == "" {
+		requestID = upstreamRequestID(result.Header)
+	}
+	*result = startedUnaryFailureWithRequestID(result.StatusCode, result.Header, requestID, execution.ErrorKindInternal, "upstream returned an invalid decisions probe response")
 	result.Usage = knownUsage
 	result.UpstreamProtocol = protocol.Decisions
 }

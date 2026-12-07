@@ -272,6 +272,26 @@ func (s ResponseScrub) Empty() bool {
 	return len(s.AnyKeys) == 0 && len(s.UsageKeys) == 0 && len(s.HeaderPrefixes) == 0
 }
 
+// UpstreamRequestID declares channel-specific response locations that carry
+// an upstream request or generation identifier.
+// Resolution precedence: PrimaryHeaders -> standard headers -> BodyPaths -> FallbackHeaders.
+type UpstreamRequestID struct {
+	// PrimaryHeaders are read before response scrubbing and take precedence over
+	// standard headers and body paths (e.g. "X-Generation-Id").
+	PrimaryHeaders []string
+	// BodyPaths are dot-separated JSON member paths read from 2xx unencoded
+	// JSON responses before response scrubbing when no primary or standard header matched.
+	BodyPaths []string
+	// FallbackHeaders are read before response scrubbing and used only when no
+	// primary header, standard header, or body path yielded a valid ID (e.g. "X-Vercel-Id").
+	FallbackHeaders []string
+}
+
+// Empty reports whether the declaration configures no channel-specific sources.
+func (u UpstreamRequestID) Empty() bool {
+	return len(u.PrimaryHeaders) == 0 && len(u.BodyPaths) == 0 && len(u.FallbackHeaders) == 0
+}
+
 // ExtensionID is a strongly typed code-owned extension binding.
 type ExtensionID string
 
@@ -373,6 +393,7 @@ type Definition struct {
 	CredentialValidator CredentialValidatorID
 	Provider            ProviderBinding
 	ResponseScrub       ResponseScrub
+	UpstreamRequestID   UpstreamRequestID
 	Routes              []Route
 	Capabilities        CapabilityBindings
 }

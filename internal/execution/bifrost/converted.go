@@ -167,19 +167,21 @@ func (r *Runtime) executeCountTokens(
 	case <-callContext.Done():
 		return unaryContextFailure(requestContext, false)
 	}
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
-		return convertedUnaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		return convertedUnaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 	}
-	if failure := largeUnaryResponseFailure(bifrostContext); failure != nil {
+	if failure := largeUnaryResponseFailureForMeta(meta, bifrostContext); failure != nil {
 		return *failure
 	}
 	if outcome.response == nil {
 		return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned no count tokens response")
 	}
 	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
+	requestID := meta.ObserveHeaders(headers)
 	body, err := encodeCountTokensResponse(prepared.clientProtocol, outcome.response)
 	if err != nil {
-		return startedUnaryFailure(http.StatusOK, headers, execution.ErrorKindInternal, "encode count tokens response")
+		return startedUnaryFailureWithRequestID(http.StatusOK, headers, requestID, execution.ErrorKindInternal, "encode count tokens response")
 	}
 	return execution.AttemptResult{
 		DispatchState:     execution.DispatchMaybeSent,
@@ -188,7 +190,7 @@ func (r *Runtime) executeCountTokens(
 		Header:            headers,
 		Body:              body,
 		Model:             outcome.response.Model,
-		UpstreamRequestID: upstreamRequestID(headers),
+		UpstreamRequestID: requestID,
 	}
 }
 
@@ -329,28 +331,30 @@ func (r *Runtime) executeConvertedResponses(
 		return unaryContextFailure(requestContext, false)
 	}
 
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
 		captureAppliedReasoning(&outcome.err.ExtraFields.RawRequest, &appliedReasoning)
-		return convertedUnaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		return convertedUnaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 	}
 	if outcome.response != nil {
 		captureAppliedReasoning(&outcome.response.ExtraFields.RawRequest, &appliedReasoning)
 	}
-	if failure := largeUnaryResponseFailure(bifrostContext); failure != nil {
+	if failure := largeUnaryResponseFailureForMeta(meta, bifrostContext); failure != nil {
 		return *failure
 	}
 	if outcome.response == nil {
 		return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned no response")
 	}
 	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
+	requestID := meta.ObserveHeaders(headers)
 	body, usageEvidence, err := encodeConvertedResponsesResponse(prepared.clientProtocol, bifrostContext, outcome.response)
 	if err != nil {
-		return startedUnaryFailure(http.StatusOK, headers, execution.ErrorKindInternal, "encode converted response")
+		return startedUnaryFailureWithRequestID(http.StatusOK, headers, requestID, execution.ErrorKindInternal, "encode converted response")
 	}
 	if needsClientModelAlias(spec) {
 		body, err = rewriteClientResponseModel(spec.ClientProtocol, body, spec.ClientModel)
 		if err != nil {
-			return startedUnaryFailure(http.StatusOK, headers, execution.ErrorKindInternal, "rewrite converted response model")
+			return startedUnaryFailureWithRequestID(http.StatusOK, headers, requestID, execution.ErrorKindInternal, "rewrite converted response model")
 		}
 	}
 	return execution.AttemptResult{
@@ -360,7 +364,7 @@ func (r *Runtime) executeConvertedResponses(
 		Header:            headers,
 		Body:              body,
 		Model:             outcome.response.Model,
-		UpstreamRequestID: upstreamRequestID(headers),
+		UpstreamRequestID: requestID,
 		Usage:             usageEvidence,
 	}
 }
@@ -670,10 +674,11 @@ func (r *Runtime) executeConvertedResponsesStream(
 		return streamContextFailure(requestContext, preResponse.expired(), false, nil, "", "", nil)
 	}
 	preResponse.stop()
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
 		wireUsage.discardErrorRaw(outcome.err)
 		captureAppliedReasoning(&outcome.err.ExtraFields.RawRequest, &appliedReasoning)
-		result := convertedStreamErrorResult(outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
+		result := convertedStreamErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
 		markPromotedStreamRejectionReplaySafe(&result)
 		return result
 	}
@@ -682,7 +687,7 @@ func (r *Runtime) executeConvertedResponsesStream(
 	}
 
 	headers := responseHeaders(nil, bifrostContext, true)
-	requestID := upstreamRequestID(headers)
+	requestID := meta.ObserveHeaders(headers)
 	if err := sink(execution.StreamEvent{
 		Sequence:          1,
 		Kind:              execution.StreamEventReady,
@@ -735,9 +740,9 @@ func (r *Runtime) executeConvertedResponsesStream(
 				if chunk != nil && chunk.BifrostError != nil {
 					wireUsage.discardErrorRaw(chunk.BifrostError)
 					captureAppliedReasoning(&chunk.BifrostError.ExtraFields.RawRequest, &appliedReasoning)
-					return streamErrorResult(chunk.BifrostError, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+					return streamErrorResultForMeta(meta, chunk.BifrostError, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 				}
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 
 			response := chunk.BifrostResponsesStreamResponse
@@ -757,12 +762,12 @@ func (r *Runtime) executeConvertedResponsesStream(
 				var err error
 				if err = wireUsage.applyResponses(response.Response.Usage); err != nil {
 					callCancel()
-					return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+					return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 				}
 				chunkUsage, err = usageEvidenceFromResponses(response.Response.Usage)
 				if err != nil {
 					callCancel()
-					return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+					return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 				}
 			}
 			if evidence := wireUsage.evidence(); evidence != nil {
@@ -771,7 +776,7 @@ func (r *Runtime) executeConvertedResponsesStream(
 			frames, err := encoder.encode(bifrostContext, response, raw)
 			if err != nil {
 				callCancel()
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 			for _, frame := range frames {
 				if needsClientModelAlias(spec) {
