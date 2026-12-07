@@ -11,6 +11,9 @@
 | `03e1da4824f9ccf37410fba069560addd6420534` | feat(gateway): add voice modes and live call retries (#765) | 2026-09-26 | 2026-10-26 | 在 `0a01cdde` 的 live 中继上扩展语音模式与通话重试，dev 没有 live 代码 | 随 `0a01cdde` 一起恢复 |
 | `41339ae935e89f68d342273711a5e91a5f4617bf` | fix(gateway): Restore live logs and bound teardown (#774) | 2026-09-26 | 2026-10-28 | 修 `0a01cdde`/`03e1da48` 引入的 live 会话日志与拆除流程，dev 没有 live 代码 | 在 `03e1da48` 之后恢复 |
 | `935aff9776e46fceb23caf3f6c141d28d7533be6` | fix(cpa): refresh subscription model catalogs online (#835) | 2026-10-09 | 2026-11-05 | 用户决定暂缓在线更新；上游逐副本下载目录，共享目录方案缺少 CPA 公开装载接口，暂不引入补丁依赖或完整 SDK 副本 | 重新确认目录一致性要求及依赖方案，通过架构闸门后恢复 |
+| `44814181b44e2bee76c6bb79751b8d2b6b9ec350` | feat(channel): add audio-speech protocol for OpenRouter and Mistral speech (#918) | 2026-10-28 | 2026-12-04 | 上游不对 TTS 主调用计费（`usage=not_applicable`、费用为 0），无法通过 AccessKey 费用额度控费；非流式原始音频为整包缓冲且无用量返回 | 补齐音频计费方案（如按输入字符计费或明确 SSE 计费边界）并通过架构闸门后恢复 |
+| `1164493e30da40bfac2987ee09e8e86fcbead865` | fix(channel): 补齐 OpenAI Audio Speech 原生路由 (#964) | 2026-11-12 | 2026-12-04 | 依赖 `44814181` 引入的 `audio-speech` 协议，dev 未引入该协议 | 随 `44814181` 一起恢复 |
+| `355448ad1bc4bb748d3fce5f18e3d93b3067697c` | feat(audio): support speech SSE and restore READMEs (#970) | 2026-11-13 | 2026-12-04 | 在 `44814181`/`1164493e` 之上扩展语音 SSE 透传，但仍不采集用量、不计费（`not_applicable`），且仅支持 OpenAI/Mistral 原生 SSE，不支持 OpenRouter 流式及原始音频流式 | 在 `44814181` 与 `1164493e` 之后一起恢复，并同步落实音频计费方案 |
 
 ### `0a01cdde` 改动范围
 
@@ -59,6 +62,26 @@
 - 共享方案需拆分下载与装载：复用集群任务租约，将有效目录存 Redis，各副本加载派生镜像。CPA v8.0.8 未公开静态目录装载接口；仅在现有 cpaembedded 包装层增加函数不能访问未导出的实现。若采用补丁依赖，必须保留目录校验、变化检测与刷新通知语义。
 - 2026-11-05：用户最终决定不引入 #835 功能，仅用 `git merge -s ours` 记录祖先关系，并在本文件暂缓登记。此次 merge 仅增加本备忘录，不引入上述 6 个文件的上游改动；此前讨论的 Redis 方案不作为本次实施授权。
 - 恢复时不能再次直接 merge 此提交。必须按当时的 dev 架构手工移植，或以 `git cherry-pick 935aff9776e46fceb23caf3f6c141d28d7533be6` 为移植起点，重新执行架构闸门和验证。后续上游修改本更新器时，必须先核对本条暂缓决定。
+
+### `44814181` 改动范围
+
+- 规模：56 个文件，+812 / -48。
+- 新增渠道无关的 `protocol.AudioSpeech`（`POST /v1/audio/speech`、`OperationAudioSpeech`），为 OpenRouter 和 Mistral 声明原生路由；新增 `internal/dialect/audio_speech.go`、`internal/execution/bifrost/audio_speech.go`，并在 `passthrough.go` 对 `audio/*` 响应按实际 gzip/zstd 解码结果判定压缩编码以避免 Raw PCM 魔数误判；同步协议标签、路由、参数覆盖与 classic/modern 前端。
+- 计费与流式现状：`AudioSpeech.InspectRequest` 未开启 `ObserveUsage` 且未实现 `UsageExtractor`，所有请求记为 `usage=not_applicable`、费用 0，AccessKey 费用额度无法控费；仅支持非流式一元透传（整包缓冲后返回）。
+- 2026-11-28：已用 `git merge -s ours` 记录祖先关系（dev 提交 `1fe658b1`），内容未带入。`merge-base` 已越过它，**恢复时不能再走 merge**，需按当时的 dev 架构手工移植或以 `git cherry-pick 44814181` 为起点，并重过架构闸门。移植时无需恢复已跳过的 `#780`（`2ef32f41`，`protocol.Mistral`），`audioSpeechTarget` 对 OpenAI-compatible 渠道直接去 `/v1` 前缀即可；classic 前端与 `mistral_audio_speech` 历史日志兼容代码在 dev 直接丢弃。
+
+### `1164493e` 改动范围
+
+- 规模：10 个文件，+35 / -5。
+- 为 `internal/channel/modules/openai.go` 补齐 `protocol.AudioSpeech` 原生路由，更新 `audioSpeechTarget`（OpenAI 与 OpenRouter 同样按 SDK base URL 拼接 `/v1/audio/speech`）、路由黄金测试、执行器与网关测试及三份 README。
+- 2026-12-04：沿用 `#918` 长期决定，已用 `git merge -s ours` 记录祖先关系（dev 提交 `8659c96a`），内容未带入。恢复 `44814181` 时一并 `git cherry-pick 1164493e` 或手工合入。
+
+### `355448ad` 改动范围
+
+- 规模：13 个文件，+547 / -29。
+- 在 `#918`/`#964` 之上支持 Audio Speech SSE 透传：`internal/dialect/audio_speech.go` 解析 `stream_format`（`audio`/`sse`）并实现 `StreamEventClassifier`（识别 `speech.audio.done`、`error` 及无类型 error）；`internal/execution/bifrost/audio_speech.go` 校验各渠道原生流式开关（OpenAI 要求 `stream_format: "sse"`，Mistral 要求 `stream: true`，OpenRouter 显式拒绝 SSE 返回 400）；`internal/parameteroverride/rules.go` 与 `internal/control/group_create.go` 禁止参数覆盖修改 `stream_format`；还原三份 README 中 `#964` 添加的“不支持 SSE”说明。
+- 计费与流式限制：仍未开启 `ObserveUsage` / 未实现 `UsageExtractor`（计费仍为 0）；仅 OpenAI（`gpt-4o-mini-tts` 等）与 Mistral 支持原生 SSE 流式，非流式/OpenRouter 仍为整包缓冲且响应体不含 usage。
+- 2026-12-04：用户决定不引入 `#970`，仅用 `git merge -s ours` 记录祖先关系，并在本文件暂缓登记。此次 merge 仅更新本备忘录，不引入上述 13 个文件的上游改动。恢复时在 `44814181` 与 `1164493e` 之后 `git cherry-pick 355448ad` 或手工移植，并同步补齐音频计费方案；后续上游 `b4bebbc4`（#988）也会改动 `internal/execution/bifrost/audio_speech.go`，合入 `#988` 时该文件 hunk 同样丢弃，恢复时需一并核对。
 
 ## 已恢复
 
