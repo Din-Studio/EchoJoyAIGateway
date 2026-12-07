@@ -337,6 +337,19 @@ func (s *Service) writeGroupConfig(
 	mutate func(*gorm.DB) error,
 	afterCommitBeforePublish func() error,
 ) (*state.ConfigSnapshot, error) {
+	return s.writeGroupConfigWithCatalog(ctx, func(tx *gorm.DB, _ *catalog.Snapshot) error {
+		if mutate == nil {
+			return nil
+		}
+		return mutate(tx)
+	}, afterCommitBeforePublish)
+}
+
+func (s *Service) writeGroupConfigWithCatalog(
+	ctx context.Context,
+	mutate func(*gorm.DB, *catalog.Snapshot) error,
+	afterCommitBeforePublish func() error,
+) (*state.ConfigSnapshot, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := s.enforceOperationRecoveryBarrierLocked(ctx, 0); err != nil {
@@ -360,7 +373,7 @@ func (s *Service) writeGroupConfig(
 
 func (s *Service) writeGroupConfigLocked(
 	ctx context.Context,
-	mutate func(*gorm.DB) error,
+	mutate func(*gorm.DB, *catalog.Snapshot) error,
 	afterCommitBeforePublish func() error,
 ) (*state.ConfigSnapshot, error) {
 	var catalogSnapshot *catalog.Snapshot
@@ -369,7 +382,7 @@ func (s *Service) writeGroupConfigLocked(
 	}
 	var committedInput state.CompileInput
 	err := s.withControlTransaction(ctx, func(tx *gorm.DB) error {
-		if err := mutate(tx); err != nil {
+		if err := mutate(tx, catalogSnapshot); err != nil {
 			return err
 		}
 		if err := reconcileReferencedPrices(tx, catalogSnapshot); err != nil {

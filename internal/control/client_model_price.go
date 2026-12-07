@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"gpt-load/internal/catalog"
 	app_errors "gpt-load/internal/platform/errors"
 	"gpt-load/internal/platform/response"
 	"gpt-load/internal/pricing"
@@ -164,4 +165,134 @@ func (s *Server) handlePutClientModelPrice(c *gin.Context) {
 		return
 	}
 	response.SuccessI18n(c, "common.success", result)
+}
+
+// seedNewClientModelPricesBeforeGroupWrite 在模型首次加入网关时，用首个上游模型的价格初始化统一对外价。
+// 前置条件：必须在同一事务中创建或更新 models.Group 行之前调用，否则 groups 扫描无法区分已存在与新增客户端模型。
+// 后续对上游价格或目录的更新保持独立，不回写已有或未定价的客户端模型。
+func seedNewClientModelPricesBeforeGroupWrite(
+	tx *gorm.DB,
+	snapshot *catalog.Snapshot,
+	channelID string,
+	incoming []GroupModel,
+) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+
+	var existingGroups []models.Group
+	if err := tx.Model(&models.Group{}).Select("models").Find(&existingGroups).Error; err != nil {
+		return fmt.Errorf("load existing groups for client price seeding: %w", app_errors.ParseDBError(err))
+	}
+	existingClientModels := make(map[string]struct{})
+	for _, group := range existingGroups {
+		var groupModels []GroupModel
+		if err := decodeGroupDiscoveryJSON(group.Models, &groupModels); err != nil {
+			return fmt.Errorf("decode existing group models for client price seeding: %w", app_errors.ErrInternalServer)
+		}
+		for _, model := range groupModels {
+			if name := model.clientModelName(); name != "" {
+				existingClientModels[name] = struct{}{}
+			}
+		}
+	}
+
+	type seedCandidate struct {
+		clientModel     string
+		upstreamModelID string
+	}
+	candidates := make([]seedCandidate, 0, len(incoming))
+	candidateNames := make([]string, 0, len(incoming))
+	seen := make(map[string]struct{}, len(incoming))
+	for _, model := range incoming {
+		clientModel := model.clientModelName()
+		if clientModel == "" {
+			continue
+		}
+		if _, exists := existingClientModels[clientModel]; exists {
+			continue
+		}
+		if _, dup := seen[clientModel]; dup {
+			continue
+		}
+		seen[clientModel] = struct{}{}
+		candidates = append(candidates, seedCandidate{
+			clientModel:     clientModel,
+			upstreamModelID: model.ID,
+		})
+		candidateNames = append(candidateNames, clientModel)
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	var existingPriced []string
+	if err := tx.Model(&models.ClientModelPrice{}).
+		Where("client_model IN ?", candidateNames).
+		Pluck("client_model", &existingPriced).Error; err != nil {
+		return fmt.Errorf("load existing client model prices: %w", app_errors.ParseDBError(err))
+	}
+	alreadyPriced := make(map[string]struct{}, len(existingPriced))
+	for _, name := range existingPriced {
+		alreadyPriced[name] = struct{}{}
+	}
+	remaining := candidates[:0]
+	for _, candidate := range candidates {
+		if _, exists := alreadyPriced[candidate.clientModel]; !exists {
+			remaining = append(remaining, candidate)
+		}
+	}
+	if len(remaining) == 0 {
+		return nil
+	}
+
+	var priceRows []models.ModelPrice
+	if err := tx.Find(&priceRows).Error; err != nil {
+		return fmt.Errorf("load upstream model prices for client price seeding: %w", app_errors.ParseDBError(err))
+	}
+	if err := resolveModelPriceReferences(priceRows); err != nil {
+		return err
+	}
+	byIdentity := make(map[pricing.Identity]models.ModelPrice, len(priceRows))
+	for _, row := range priceRows {
+		identity, err := PriceIdentityForChannelModel(row.ChannelID, row.ModelID)
+		if err != nil {
+			return fmt.Errorf("validate upstream model price identity: %w", app_errors.ErrInternalServer)
+		}
+		byIdentity[identity] = row
+	}
+
+	for _, candidate := range remaining {
+		identity, err := PriceIdentityForChannelModel(channelID, candidate.upstreamModelID)
+		if err != nil {
+			return fmt.Errorf("validate seed upstream identity: %w", app_errors.ErrInternalServer)
+		}
+		sourceRow, ok := byIdentity[identity]
+		if !ok {
+			sourceRow, err = newReconciledModelPrice(referencedPrice{identity: identity}, snapshot)
+			if err != nil {
+				return fmt.Errorf("resolve catalog price for client model %q: %w", candidate.clientModel, app_errors.ErrInternalServer)
+			}
+		}
+		if sourceRow.InputPriceNanoUSDPerMillionTokens == nil &&
+			sourceRow.OutputPriceNanoUSDPerMillionTokens == nil &&
+			sourceRow.CacheReadPriceNanoUSDPerMillionTokens == nil &&
+			sourceRow.CacheWritePriceNanoUSDPerMillionTokens == nil {
+			continue
+		}
+
+		desired := models.ClientModelPrice{
+			ClientModel:                            candidate.clientModel,
+			InputPriceNanoUSDPerMillionTokens:      cloneModelPriceValue(sourceRow.InputPriceNanoUSDPerMillionTokens),
+			OutputPriceNanoUSDPerMillionTokens:     cloneModelPriceValue(sourceRow.OutputPriceNanoUSDPerMillionTokens),
+			CacheReadPriceNanoUSDPerMillionTokens:  cloneModelPriceValue(sourceRow.CacheReadPriceNanoUSDPerMillionTokens),
+			CacheWritePriceNanoUSDPerMillionTokens: cloneModelPriceValue(sourceRow.CacheWritePriceNanoUSDPerMillionTokens),
+			ContextPriceTiers:                      append(models.JSON(nil), sourceRow.ContextPriceTiers...),
+			ModePriceSchedules:                     append(models.JSON(nil), sourceRow.ModePriceSchedules...),
+		}
+		if err := tx.Create(&desired).Error; err != nil {
+			return fmt.Errorf("persist seeded client model price: %w", app_errors.ParseDBError(err))
+		}
+	}
+	return nil
 }

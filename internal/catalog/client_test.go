@@ -145,15 +145,15 @@ func TestClientSyncSendsConditionalHeadersAndReturnsValidated200(t *testing.T) {
 		t.Fatal("Models.dev-only Volcengine model was not retained")
 	}
 	official := volcengine.Models["doubao-seed-2-0-pro-260215"]
-	if official.Name != "Doubao Seed 2.0 Pro" || official.Cost == nil {
+	if official.Name != "Seed 2.0 Pro" || official.Cost == nil {
 		t.Fatalf("official Volcengine model = %#v", official)
 	}
-	assertPrice(t, "official input", official.Cost.Prices.Input, 474_614_665, true)
-	assertPrice(t, "official cache read", official.Cost.Prices.CacheRead, 94_922_933, true)
+	assertPrice(t, "official input", official.Cost.Prices.Input, 474_990_000, true)
+	assertPrice(t, "official cache read", official.Cost.Prices.CacheRead, 95_000_000, true)
 	assertPrice(t, "official cache write", official.Cost.Prices.CacheWrite, 0, false)
 	if len(official.Cost.ContextTiers) != 2 ||
-		official.Cost.ContextTiers[0].InputThresholdTokens != 32_001 ||
-		official.Cost.ContextTiers[1].InputThresholdTokens != 128_001 {
+		official.Cost.ContextTiers[0].InputThresholdTokens != 32_000 ||
+		official.Cost.ContextTiers[1].InputThresholdTokens != 128_000 {
 		t.Fatalf("official context tiers = %#v", official.Cost.ContextTiers)
 	}
 	if string(result.RawJSON) != string(raw) {

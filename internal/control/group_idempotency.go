@@ -147,6 +147,9 @@ func (s *Service) CreateGroupIdempotent(
 			if err != nil {
 				return idempotentMutationResult{}, err
 			}
+			if err := seedNewClientModelPricesBeforeGroupWrite(tx, catalogSnapshot, string(normalized.channelID), normalized.models); err != nil {
+				return idempotentMutationResult{}, err
+			}
 			if err := tx.Create(&group).Error; err != nil {
 				return idempotentMutationResult{}, app_errors.ParseDBError(err)
 			}
