@@ -33,6 +33,11 @@ func Volcengine() spec.Module {
 				EndpointPolicy:    spec.EndpointFixedWithOverride,
 				FixedBaseURL:      "https://ark.cn-beijing.volces.com/api/v3",
 			},
+			UpstreamRequestID: spec.UpstreamRequestID{
+				PrimaryHeaders:  []string{"X-Request-Id", "X-Tt-Logid"},
+				BodyPaths:       []string{"id"},
+				FallbackHeaders: []string{"X-Client-Request-Id"},
+			},
 			Routes: []spec.Route{
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationChatCompletion, execution.RouteNative),
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationListModels, execution.RouteNative),
