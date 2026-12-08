@@ -11,6 +11,7 @@ import {
   getModelSource,
   modelContextKey,
   modelSourceKey,
+  priceFields,
   resetModelPrice,
   saveClientModelPrice,
   type ModelFilters,
@@ -118,6 +119,16 @@ const clientPrice = computed(
     },
 )
 const clientForm = ref<InstanceType<typeof ModelPriceForm>>()
+const restorableUpstreamPrice = computed(() => {
+  const sourcePrice = price.value ?? chosen.value?.price
+  return sourcePrice && priceFields.some((field) => sourcePrice.prices[field] !== null)
+    ? sourcePrice
+    : null
+})
+function restoreClientPriceFromUpstream(): void {
+  if (busy.value || !restorableUpstreamPrice.value) return
+  clientForm.value?.applyPrice(restorableUpstreamPrice.value)
+}
 // 保存成功或放弃修改后，从服务端数据重建统一价草稿。
 const clientVersion = ref(0)
 const clientDirty = ref(false)
@@ -302,9 +313,20 @@ async function reset(): Promise<void> {
               :key="clientVersion"
               :price="clientPrice"
               :unpriced-allowed="false"
+              multiplier-enabled
               :disabled="busy"
               @dirty="clientDirty = $event"
-            />
+            >
+              <template #multiplier-actions>
+                <AppButton
+                  size="sm"
+                  :icon="RotateCcw"
+                  :disabled="busy || !restorableUpstreamPrice"
+                  @click="restoreClientPriceFromUpstream()"
+                  >{{ t('modelManager.restorePrice') }}</AppButton
+                >
+              </template>
+            </ModelPriceForm>
             <ModelPricingDetails v-else-if="modelData.price" :price="modelData.price" />
             <p v-else class="modern-model-client-price-empty">
               {{ t('modelManager.clientPricePending') }}
