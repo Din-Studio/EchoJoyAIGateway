@@ -1,0 +1,49 @@
+# Development cluster (xlqy) values for EchoJoy AI Gateway
+replicaCount: 1
+
+image:
+  repository: docker.echojoy.cn/echojoy-gateway/ai-gateway
+  tag: "dev"
+  pullPolicy: Always
+
+imagePullSecrets:
+  - name: regcred-echojoy
+
+# Match lingying-gateway hostAliases so in-cluster pods resolve *.dev.echojoy.cn to Envoy Gateway VIP
+hostAliases:
+  - ip: "192.168.48.5"
+    hostnames:
+      - auth.dev.echojoy.cn
+      - gateway.dev.echojoy.cn
+      - console.dev.echojoy.cn
+      - aigw.dev.echojoy.cn
+
+config:
+  logLevel: "debug"
+  logFormat: "json"
+  redisAddrs: "redis.redis.svc.cluster.local:6379"
+  redisKeyPrefix: "gl"
+  # Call Lingying billing endpoints directly over in-cluster Service DNS
+  lingyingBillingBaseUrl: "http://lingying-gateway.lingying-gateway.svc.cluster.local"
+  lingyingUsageDeliveryBatchSize: "100"
+  # Casdoor OIDC verification (matches lingying-gateway OIDC_ISSUER)
+  echojoyAuthIssuer: "https://auth.dev.echojoy.cn"
+  echojoyAuthJwksUrl: "https://auth.dev.echojoy.cn/.well-known/jwks"
+  echojoyAuthAudience: ""
+
+secret:
+  existingSecret: "ai-gateway-secrets"
+  create: false
+
+httpRoute:
+  enabled: true
+  hostnames:
+    - aigw.dev.echojoy.cn
+
+gatewayRoutes:
+  enabled: true
+  hostnames:
+    - gateway.dev.echojoy.cn
+
+redis:
+  enabled: false

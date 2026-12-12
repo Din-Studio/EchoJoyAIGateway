@@ -1,0 +1,25 @@
+EchoJoy AI Gateway ({{ include "ai-gateway.fullname" . }}) has been deployed in namespace {{ .Release.Namespace }}.
+
+In-cluster Service:
+  http://{{ include "ai-gateway.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+{{- if .Values.httpRoute.enabled }}
+
+Standalone HTTPS endpoint (Admin UI & direct API):
+{{- range .Values.httpRoute.hostnames }}
+  https://{{ . }}
+{{- end }}
+{{- end }}
+{{- if .Values.gatewayRoutes.enabled }}
+
+Gateway data-plane path takeover (strips /gateway prefix):
+{{- range .Values.gatewayRoutes.hostnames }}
+  https://{{ . }}/gateway/v1/chat/completions
+  https://{{ . }}/gateway/v1/messages*
+  https://{{ . }}/gateway/v1/responses*
+  https://{{ . }}/gateway/v1beta/models/*
+{{- end }}
+{{- end }}
+
+Verify rollout:
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "ai-gateway.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get pods,svc,httproute

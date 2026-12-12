@@ -1,0 +1,160 @@
+replicaCount: 1
+
+image:
+  repository: docker.echojoy.cn/echojoy-gateway/ai-gateway
+  tag: "dev"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: regcred-echojoy
+
+nameOverride: ""
+fullnameOverride: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 3001
+
+terminationGracePeriodSeconds: 30
+
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 2Gi
+
+# Cluster-internal host overrides for *.dev.echojoy.cn pointing at the Envoy Gateway VIP
+hostAliases: []
+
+# Non-sensitive environment variables rendered into ConfigMap
+config:
+  host: "0.0.0.0"
+  port: "3001"
+  gracefulShutdownTimeout: "20"
+  readTimeout: "120"
+  idleTimeout: "3660"
+  databaseMaxOpenConnections: "10"
+  databaseMaxIdleConnections: "5"
+  # Ignored when redis.enabled is true (defaults to built-in redis service)
+  redisAddrs: "redis.redis.svc.cluster.local:6379"
+  redisTls: "false"
+  redisKeyPrefix: "gl"
+  redisMinIdleConns: "4"
+  responseBindingTtl: "168h"
+  clientIpHeader: "X-Forwarded-For"
+  trustedProxies: ""
+  logLevel: "info"
+  logFormat: "json"
+  goMemLimit: "1536MiB"
+  tz: "Asia/Shanghai"
+  # Optional override; leave empty to use runtime setting
+  modelsDevAutoSyncEnabled: ""
+  # Lingying gateway billing callback (set together with secret LINGYING_BILLING_TOKEN)
+  lingyingBillingBaseUrl: ""
+  lingyingUsageDeliveryBatchSize: "100"
+  # OIDC / Casdoor access token verification
+  echojoyAuthIssuer: ""
+  echojoyAuthJwksUrl: ""
+  echojoyAuthAudience: ""
+  # Extra key-value pairs appended to ConfigMap
+  extra: {}
+
+# Sensitive environment variables:
+# AUTH_KEY, ENCRYPTION_KEY, DATABASE_DSN, REDIS_PASSWORD (optional), LINGYING_BILLING_TOKEN (optional)
+secret:
+  # Recommended: create the Secret out-of-band and reference it here so credentials never enter Helm values/Git.
+  existingSecret: "ai-gateway-secrets"
+  # Only used when existingSecret is empty.
+  create: false
+  data: {}
+
+# Extra raw env entries on the gateway container
+extraEnv: []
+
+probes:
+  startup:
+    path: /health
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 30
+  readiness:
+    path: /health
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  liveness:
+    path: /health
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+# Standalone HTTPRoute (Admin UI & direct API access)
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: public
+      namespace: edge-gateway
+      sectionName: https-wildcard
+  hostnames:
+    - aigw.dev.echojoy.cn
+  timeouts:
+    # 0s disables Envoy Gateway request timeout for long-running LLM SSE streams
+    request: "0s"
+    backendRequest: "0s"
+
+# Data-plane path takeover on the shared Lingying gateway hostname (matches production ALB rules)
+gatewayRoutes:
+  enabled: false
+  nameSuffix: gateway-paths
+  parentRefs:
+    - name: public
+      namespace: edge-gateway
+      sectionName: https-wildcard
+  hostnames:
+    - gateway.dev.echojoy.cn
+  timeouts:
+    request: "0s"
+    backendRequest: "0s"
+
+# Optional dedicated Redis deployment (noeviction + AOF) for strict production parity
+redis:
+  enabled: false
+  image:
+    repository: redis
+    tag: "7.4-alpine"
+    pullPolicy: IfNotPresent
+  maxmemory: "512mb"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 5Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

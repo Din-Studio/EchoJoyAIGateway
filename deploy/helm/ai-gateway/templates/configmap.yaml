@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ai-gateway.fullname" . }}-config
+  labels:
+    {{- include "ai-gateway.labels" . | nindent 4 }}
+data:
+  HOST: {{ .Values.config.host | quote }}
+  PORT: {{ .Values.config.port | quote }}
+  GRACEFUL_SHUTDOWN_TIMEOUT: {{ .Values.config.gracefulShutdownTimeout | quote }}
+  READ_TIMEOUT: {{ .Values.config.readTimeout | quote }}
+  IDLE_TIMEOUT: {{ .Values.config.idleTimeout | quote }}
+  DATABASE_MAX_OPEN_CONNECTIONS: {{ .Values.config.databaseMaxOpenConnections | quote }}
+  DATABASE_MAX_IDLE_CONNECTIONS: {{ .Values.config.databaseMaxIdleConnections | quote }}
+  REDIS_ADDRS: {{ include "ai-gateway.redisAddrs" . | quote }}
+  REDIS_TLS: {{ .Values.config.redisTls | quote }}
+  REDIS_KEY_PREFIX: {{ .Values.config.redisKeyPrefix | quote }}
+  REDIS_MIN_IDLE_CONNS: {{ .Values.config.redisMinIdleConns | quote }}
+  RESPONSE_BINDING_TTL: {{ .Values.config.responseBindingTtl | quote }}
+  CLIENT_IP_HEADER: {{ .Values.config.clientIpHeader | quote }}
+  TRUSTED_PROXIES: {{ .Values.config.trustedProxies | quote }}
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  LOG_FORMAT: {{ .Values.config.logFormat | quote }}
+  TZ: {{ .Values.config.tz | quote }}
+  {{- if .Values.config.goMemLimit }}
+  GOMEMLIMIT: {{ .Values.config.goMemLimit | quote }}
+  {{- end }}
+  {{- if ne (toString .Values.config.modelsDevAutoSyncEnabled) "" }}
+  MODELS_DEV_AUTO_SYNC_ENABLED: {{ .Values.config.modelsDevAutoSyncEnabled | quote }}
+  {{- end }}
+  {{- if .Values.config.lingyingBillingBaseUrl }}
+  LINGYING_BILLING_BASE_URL: {{ .Values.config.lingyingBillingBaseUrl | quote }}
+  LINGYING_USAGE_DELIVERY_BATCH_SIZE: {{ .Values.config.lingyingUsageDeliveryBatchSize | quote }}
+  {{- end }}
+  {{- if .Values.config.echojoyAuthIssuer }}
+  ECHOJOY_AUTH_ISSUER: {{ .Values.config.echojoyAuthIssuer | quote }}
+  {{- end }}
+  {{- if .Values.config.echojoyAuthJwksUrl }}
+  ECHOJOY_AUTH_JWKS_URL: {{ .Values.config.echojoyAuthJwksUrl | quote }}
+  {{- end }}
+  {{- if .Values.config.echojoyAuthAudience }}
+  ECHOJOY_AUTH_AUDIENCE: {{ .Values.config.echojoyAuthAudience | quote }}
+  {{- end }}
+  {{- range $k, $v := .Values.config.extra }}
+  {{ $k }}: {{ $v | quote }}
+  {{- end }}

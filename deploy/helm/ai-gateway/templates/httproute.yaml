@@ -1,0 +1,133 @@
+{{- if .Values.httpRoute.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "ai-gateway.fullname" . }}
+  labels:
+    {{- include "ai-gateway.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.httpRoute.parentRefs | nindent 4 }}
+  hostnames:
+    {{- toYaml .Values.httpRoute.hostnames | nindent 4 }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      {{- if .Values.httpRoute.timeouts }}
+      timeouts:
+        {{- with .Values.httpRoute.timeouts.request }}
+        request: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.httpRoute.timeouts.backendRequest }}
+        backendRequest: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      backendRefs:
+        - name: {{ include "ai-gateway.fullname" . }}
+          port: {{ .Values.service.port }}
+{{- end }}
+{{- if .Values.gatewayRoutes.enabled }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "ai-gateway.fullname" . }}-{{ .Values.gatewayRoutes.nameSuffix | default "gateway-paths" }}
+  labels:
+    {{- include "ai-gateway.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    {{- toYaml .Values.gatewayRoutes.parentRefs | nindent 4 }}
+  hostnames:
+    {{- toYaml .Values.gatewayRoutes.hostnames | nindent 4 }}
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /gateway/v1/chat/completions
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /v1/chat/completions
+      {{- if .Values.gatewayRoutes.timeouts }}
+      timeouts:
+        {{- with .Values.gatewayRoutes.timeouts.request }}
+        request: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.gatewayRoutes.timeouts.backendRequest }}
+        backendRequest: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      backendRefs:
+        - name: {{ include "ai-gateway.fullname" . }}
+          port: {{ .Values.service.port }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /gateway/v1/messages
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1/messages
+      {{- if .Values.gatewayRoutes.timeouts }}
+      timeouts:
+        {{- with .Values.gatewayRoutes.timeouts.request }}
+        request: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.gatewayRoutes.timeouts.backendRequest }}
+        backendRequest: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      backendRefs:
+        - name: {{ include "ai-gateway.fullname" . }}
+          port: {{ .Values.service.port }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /gateway/v1/responses
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1/responses
+      {{- if .Values.gatewayRoutes.timeouts }}
+      timeouts:
+        {{- with .Values.gatewayRoutes.timeouts.request }}
+        request: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.gatewayRoutes.timeouts.backendRequest }}
+        backendRequest: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      backendRefs:
+        - name: {{ include "ai-gateway.fullname" . }}
+          port: {{ .Values.service.port }}
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /gateway/v1beta/models
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1beta/models
+      {{- if .Values.gatewayRoutes.timeouts }}
+      timeouts:
+        {{- with .Values.gatewayRoutes.timeouts.request }}
+        request: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.gatewayRoutes.timeouts.backendRequest }}
+        backendRequest: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      backendRefs:
+        - name: {{ include "ai-gateway.fullname" . }}
+          port: {{ .Values.service.port }}
+{{- end }}
