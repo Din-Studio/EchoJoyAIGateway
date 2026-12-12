@@ -220,8 +220,12 @@ func TestLoadAccessTokenRequiresJWKSAndIssuerTogether(t *testing.T) {
 		{name: "unset"},
 		{name: "set", jwksURL: "https://auth.example/.well-known/jwks.json", issuer: "echojoyauth", audience: "lingying",
 			want: AccessTokenConfig{JWKSURL: "https://auth.example/.well-known/jwks.json", Issuer: "echojoyauth", Audience: "lingying"}},
+		{name: "casdoor direct jwks", jwksURL: "https://auth.example/.well-known/jwks", issuer: "https://auth.example", audience: "client-1",
+			want: AccessTokenConfig{JWKSURL: "https://auth.example/.well-known/jwks", Issuer: "https://auth.example", Audience: "client-1"}},
+		{name: "oidc issuer discovery only", issuer: "https://auth.example", audience: "client-1",
+			want: AccessTokenConfig{Issuer: "https://auth.example", Audience: "client-1"}},
 		{name: "jwks only", jwksURL: "https://auth.example/.well-known/jwks.json", wantErr: true},
-		{name: "issuer only", issuer: "echojoyauth", wantErr: true},
+		{name: "non-url issuer only", issuer: "echojoyauth", wantErr: true},
 		{name: "not http", jwksURL: "auth.example", issuer: "echojoyauth", wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

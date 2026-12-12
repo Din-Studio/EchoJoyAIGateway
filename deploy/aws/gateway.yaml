@@ -66,14 +66,15 @@ Parameters:
   EchoJoyAuthJwksUrl:
     Type: String
     Default: ""
-    Description: EchoJoyAuth 的 JWKS 地址；与 EchoJoyAuthIssuer 同时为空时关闭 access token
+    Description: OIDC / Casdoor 的 JWKS 地址（可留空，当 EchoJoyAuthIssuer 为 http(s) URL 时自动走 OIDC Discovery）；与 EchoJoyAuthIssuer 同时为空时关闭 access token
   EchoJoyAuthIssuer:
     Type: String
     Default: ""
+    Description: OIDC / Casdoor 的 Issuer（与灵影的 AUTH_TOKEN_ISSUER / OIDC_ISSUER 一致）
   EchoJoyAuthAudience:
     Type: String
     Default: ""
-    Description: 可选，与灵影的 AUTH_AUDIENCE 一致
+    Description: OIDC / Casdoor 的 Audience（可选，与灵影的 AUTH_AUDIENCE / OIDC_CLIENT_ID 一致）
   ClientIPHeader:
     Type: String
     Default: X-Forwarded-For
@@ -480,7 +481,7 @@ Resources:
             - {Name: LINGYING_BILLING_BASE_URL, Value: !Sub "https://${GatewayHost}"}
             # 每次批量投递最多带的用量条数；100 是灵影批量接口允许的上限，不能再调大
             - {Name: LINGYING_USAGE_DELIVERY_BATCH_SIZE, Value: "100"}
-            # EchoJoyAuth access token：离线校验 JWT，遇到未知 kid 时拉取 JWKS（至多 5 分钟一次）
+            # OIDC / Casdoor access token：离线校验 JWT（支持 RSA/EC），遇到未知 kid 时拉取 JWKS（至多 5 分钟一次）
             - {Name: ECHOJOY_AUTH_JWKS_URL, Value: !Ref EchoJoyAuthJwksUrl}
             - {Name: ECHOJOY_AUTH_ISSUER, Value: !Ref EchoJoyAuthIssuer}
             - {Name: ECHOJOY_AUTH_AUDIENCE, Value: !Ref EchoJoyAuthAudience}

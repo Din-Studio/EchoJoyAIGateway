@@ -110,9 +110,11 @@ type LingyingBillingConfig struct {
 // maxLingyingDeliveryBatchSize is the most reports Lingying accepts in one batch.
 const maxLingyingDeliveryBatchSize = 100
 
-// AccessTokenConfig verifies EchoJoyAuth access tokens, which a data-plane
-// request may present instead of an access key. An empty JWKSURL turns access
-// tokens off; JWKSURL and Issuer are set together, Audience is optional.
+// AccessTokenConfig verifies OIDC / Casdoor (and legacy EchoJoyAuth) access
+// tokens, which a data-plane request may present instead of an access key.
+// Leaving both JWKSURL and Issuer empty turns access tokens off. When JWKSURL
+// is unset, Issuer must be an http(s) URL so jwks_uri can be resolved via OIDC
+// Discovery; Audience is optional.
 type AccessTokenConfig struct {
 	JWKSURL  string
 	Issuer   string
@@ -280,17 +282,27 @@ func parseAccessTokenConfig() (AccessTokenConfig, error) {
 		Issuer:   strings.TrimSpace(os.Getenv("ECHOJOY_AUTH_ISSUER")),
 		Audience: strings.TrimSpace(os.Getenv("ECHOJOY_AUTH_AUDIENCE")),
 	}
-	if (value.JWKSURL == "") != (value.Issuer == "") {
-		return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL and ECHOJOY_AUTH_ISSUER must be set together")
-	}
-	if value.JWKSURL == "" {
+	if value.JWKSURL == "" && value.Issuer == "" {
 		return AccessTokenConfig{}, nil
 	}
-	parsed, err := url.Parse(value.JWKSURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL must be an http or https URL")
+	if value.Issuer == "" {
+		return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL and ECHOJOY_AUTH_ISSUER must be set together")
+	}
+	if value.JWKSURL != "" {
+		if !isHTTPURL(value.JWKSURL) {
+			return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL must be an http or https URL")
+		}
+		return value, nil
+	}
+	if !isHTTPURL(value.Issuer) {
+		return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL is required when ECHOJOY_AUTH_ISSUER is not an http or https URL")
 	}
 	return value, nil
+}
+
+func isHTTPURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
 }
 
 // requirePostgreSQLDSN parses DATABASE_DSN and rejects an empty or

@@ -217,7 +217,7 @@ func BuildContainer() (*dig.Container, error) {
 		func(service *ly.Service) gateway.ExternalBilling { return service },
 		func(service *ly.Service) app.UsageReportRuntime { return service },
 		func(cfg *config.Config) gateway.AccessTokenVerifier {
-			if cfg.AccessToken.JWKSURL == "" {
+			if cfg.AccessToken.JWKSURL == "" && cfg.AccessToken.Issuer == "" {
 				return nil
 			}
 			return echojoyauth.New(cfg.AccessToken)
