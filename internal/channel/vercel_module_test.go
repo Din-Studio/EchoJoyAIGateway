@@ -93,9 +93,9 @@ func TestVercelChannelContract(t *testing.T) {
 	}
 
 	wantScrub := spec.ResponseScrub{
-		AnyKeys:        []string{"provider_metadata", "generationId"},
+		AnyKeys:        []string{"provider_metadata", "providerMetadata", "generationId"},
 		UsageKeys:      []string{"cost", "market_cost", "gateway_cost", "is_byok", "cost_details"},
-		HeaderPrefixes: []string{"X-Vercel-", "X-Matched-Path"},
+		HeaderPrefixes: []string{"X-Vercel-", "X-Matched-Path", "X-Generation-Id"},
 	}
 	scrub, ok := registry.ResponseScrub(Vercel)
 	if !ok || !reflect.DeepEqual(scrub, wantScrub) {
@@ -104,6 +104,29 @@ func TestVercelChannelContract(t *testing.T) {
 	scrub.AnyKeys[0] = "mutated"
 	if again, _ := registry.ResponseScrub(Vercel); !reflect.DeepEqual(again, wantScrub) {
 		t.Fatalf("ResponseScrub returned shared state: %#v", again)
+	}
+
+	wantUpstreamID := spec.UpstreamRequestID{
+		PrimaryHeaders: []string{"X-Generation-Id"},
+		BodyPaths: []string{
+			"provider_metadata.gateway.generationId",
+			"providerMetadata.gateway.generationId",
+			"generationId",
+		},
+		FallbackHeaders: []string{"X-Vercel-Id"},
+	}
+	upstreamID, ok := registry.UpstreamRequestID(Vercel)
+	if !ok || !reflect.DeepEqual(upstreamID, wantUpstreamID) {
+		t.Fatalf("Vercel upstream request ID = %#v, want %#v", upstreamID, wantUpstreamID)
+	}
+	upstreamID.PrimaryHeaders[0] = "mutated"
+	upstreamID.BodyPaths[0] = "mutated"
+	upstreamID.FallbackHeaders[0] = "mutated"
+	if again, _ := registry.UpstreamRequestID(Vercel); !reflect.DeepEqual(again, wantUpstreamID) {
+		t.Fatalf("UpstreamRequestID returned shared state: %#v", again)
+	}
+	if _, ok := registry.UpstreamRequestID(ID("unknown-channel")); ok {
+		t.Fatal("UpstreamRequestID accepted unknown channel")
 	}
 }
 
@@ -117,6 +140,34 @@ func TestCompileResponseScrubRejectsBlankEntries(t *testing.T) {
 	} {
 		if _, err := compileResponseScrub("test", rules); err == nil {
 			t.Fatalf("compileResponseScrub(%#v) accepted an invalid entry", rules)
+		}
+	}
+}
+
+func TestCompileUpstreamRequestIDRejectsInvalidRules(t *testing.T) {
+	t.Parallel()
+
+	invalid := []spec.UpstreamRequestID{
+		{PrimaryHeaders: []string{""}},
+		{PrimaryHeaders: []string{" X-Generation-Id"}},
+		{PrimaryHeaders: []string{"X-Generation-Id\n"}},
+		{PrimaryHeaders: []string{"Invalid Header"}},
+		{PrimaryHeaders: []string{"Authorization"}},
+		{PrimaryHeaders: []string{"X-Generation-Id", "x-generation-id"}},
+		{FallbackHeaders: []string{"X-Api-Key"}},
+		{FallbackHeaders: []string{"X-Vercel-Id "}},
+		{FallbackHeaders: []string{"X-Vercel-Id", "x-vercel-id"}},
+		{BodyPaths: []string{""}},
+		{BodyPaths: []string{".generationId"}},
+		{BodyPaths: []string{"generationId."}},
+		{BodyPaths: []string{"provider_metadata..generationId"}},
+		{BodyPaths: []string{"provider_metadata. gate.generationId"}},
+		{BodyPaths: []string{"provider_metadata.\ngateway"}},
+		{BodyPaths: []string{"generationId", "generationId"}},
+	}
+	for _, rule := range invalid {
+		if _, err := compileUpstreamRequestID("test", rule); err == nil {
+			t.Fatalf("compileUpstreamRequestID(%#v) accepted an invalid rule", rule)
 		}
 	}
 }

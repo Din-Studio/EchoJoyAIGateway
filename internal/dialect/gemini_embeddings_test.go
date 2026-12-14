@@ -82,7 +82,7 @@ func TestGeminiEmbeddingsInspectRequestRejectsInvalidContract(t *testing.T) {
 			if _, err := NewGeminiEmbeddings().InspectRequest(request); err == nil {
 				t.Fatal("InspectRequest() error = nil")
 			}
-			if _, err := NewGeminiEmbeddings().SanitizeRequestForAttempt(request, "upstream"); err == nil {
+			if _, err := NewGeminiEmbeddings().SanitizeRequestForAttempt(request, "upstream", "models/upstream"); err == nil {
 				t.Fatal("SanitizeRequestForAttempt() error = nil")
 			}
 		})
@@ -127,7 +127,7 @@ func TestGeminiEmbeddingsSanitizeRequestForAttemptRewritesEveryModel(t *testing.
 				Method: http.MethodPost,
 				Path:   test.path,
 				Body:   []byte(test.body),
-			}, "gemini-embedding-001")
+			}, "gemini-embedding-001", "models/gemini-embedding-001")
 			if err != nil {
 				t.Fatalf("SanitizeRequestForAttempt() error = %v", err)
 			}
@@ -151,7 +151,7 @@ func TestGeminiEmbeddingsSanitizeRequestForAttemptRejectsInvalidTarget(t *testin
 		Body:   []byte(`{"content":{}}`),
 	}
 	for _, model := range []string{"", " m", "a/b"} {
-		if _, err := NewGeminiEmbeddings().SanitizeRequestForAttempt(request, model); err == nil {
+		if _, err := NewGeminiEmbeddings().SanitizeRequestForAttempt(request, model, "models/"+model); err == nil {
 			t.Fatalf("SanitizeRequestForAttempt(%q) error = nil", model)
 		}
 	}

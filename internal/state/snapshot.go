@@ -17,6 +17,7 @@ import (
 	"gpt-load/internal/configdependency"
 	"gpt-load/internal/connection"
 	"gpt-load/internal/execution"
+	"gpt-load/internal/health"
 	"gpt-load/internal/jev"
 	"gpt-load/internal/outboundproxy"
 	"gpt-load/internal/parameteroverride"
@@ -78,7 +79,8 @@ type ModelConfig struct {
 	Alias string
 }
 
-func externalModelName(model ModelConfig) string {
+// ExternalName 是客户端可见、访问密钥模型过滤使用的模型名。
+func (model ModelConfig) ExternalName() string {
 	if alias := strings.TrimSpace(model.Alias); alias != "" {
 		return alias
 	}
@@ -93,20 +95,21 @@ func externalModelName(model ModelConfig) string {
 const UserDefaultKeyNamePrefix = "ly:default:"
 
 type AccessKeyConfig struct {
-	ConcurrencyLimit *int64
-	KeyPrefix        string
-	PriceMultiplier  *pricing.PriceMultiplier
-	ID               uint
-	Name             string
-	KeyHash          string
-	KeySuffix        string
-	Status           AccessKeyStatus
-	Filters          FilterSet
-	ExpiresAtMS      *int64
-	AllowedPeerCIDRs []netip.Prefix
-	RPMLimit         int64
-	CostLimitRules   []accessquota.Rule
-	Note             string
+	ConcurrencyLimit  *int64
+	KeyPrefix         string
+	PriceMultiplier   *pricing.PriceMultiplier
+	ID                uint
+	Name              string
+	KeyHash           string
+	KeySuffix         string
+	Status            AccessKeyStatus
+	Filters           FilterSet
+	ExpiresAtMS       *int64
+	AllowedPeerCIDRs  []netip.Prefix
+	RPMLimit          int64
+	CostLimitRules    []accessquota.Rule
+	RecordRequestBody bool
+	Note              string
 }
 
 type AccessKeyStatus string
@@ -161,6 +164,7 @@ func (rules HeaderRules) ConfiguredNames() []string {
 }
 
 type GroupView struct {
+	ErrorRules                health.ErrorRules
 	Priority                  int32
 	ConcurrencyLimit          int64
 	PriceMultiplier           pricing.PriceMultiplier
@@ -198,18 +202,19 @@ type GroupCatalogView struct {
 type AccessKeyView struct {
 	// ConcurrencyLimit is the effective cluster-wide limit: the key's own
 	// value, or the default setting when the key inherits; 0 is unlimited.
-	ConcurrencyLimit int64
-	KeyPrefix        string
-	PriceMultiplier  pricing.PriceMultiplier
-	ID               uint
-	Name             string
-	KeySuffix        string
-	Status           AccessKeyStatus
-	Filters          FilterSet
-	ExpiresAtMS      *int64
-	AllowedPeerCIDRs []netip.Prefix
-	RPMLimit         int64
-	CostLimitRules   []accessquota.Rule
+	ConcurrencyLimit  int64
+	KeyPrefix         string
+	PriceMultiplier   pricing.PriceMultiplier
+	ID                uint
+	Name              string
+	KeySuffix         string
+	Status            AccessKeyStatus
+	Filters           FilterSet
+	ExpiresAtMS       *int64
+	AllowedPeerCIDRs  []netip.Prefix
+	RPMLimit          int64
+	CostLimitRules    []accessquota.Rule
+	RecordRequestBody bool
 }
 
 type ConfigSnapshot struct {
@@ -273,7 +278,7 @@ func Compile(input CompileInput) (*ConfigSnapshot, error) {
 	decisionModels := map[string]struct{}{}
 	for _, group := range input.Groups {
 		for _, model := range group.Models {
-			ordinaryModels[externalModelName(model)] = struct{}{}
+			ordinaryModels[model.ExternalName()] = struct{}{}
 		}
 		if !group.Enabled {
 			continue
@@ -288,7 +293,7 @@ func Compile(input CompileInput) (*ConfigSnapshot, error) {
 				execution.OperationDecisionsCreate,
 				model.ID,
 			); supported {
-				decisionModels[externalModelName(model)] = struct{}{}
+				decisionModels[model.ExternalName()] = struct{}{}
 			}
 		}
 	}
@@ -309,7 +314,7 @@ func Compile(input CompileInput) (*ConfigSnapshot, error) {
 				continue
 			}
 			for _, model := range group.Models {
-				if _, supported := target.ModeForModel(protocol.Decisions, execution.OperationDecisionsCreate, model.ID); supported && externalModelName(model) == shared.Model {
+				if _, supported := target.ModeForModel(protocol.Decisions, execution.OperationDecisionsCreate, model.ID); supported && model.ExternalName() == shared.Model {
 					available = true
 				}
 			}
@@ -378,6 +383,7 @@ func Compile(input CompileInput) (*ConfigSnapshot, error) {
 		}
 
 		view := GroupView{
+			ErrorRules:                resolved.ErrorRules,
 			Priority:                  group.Priority,
 			PriceMultiplier:           resolvePriceMultiplier(group.PriceMultiplier),
 			ID:                        group.ID,
@@ -457,14 +463,15 @@ func newAccessKeyView(input AccessKeyConfig, defaultConcurrencyLimit int64) Acce
 	return AccessKeyView{
 		PriceMultiplier: resolvePriceMultiplier(input.PriceMultiplier),
 		ID:              input.ID, Name: input.Name, Status: input.Status,
-		KeySuffix:        input.KeySuffix,
-		KeyPrefix:        input.KeyPrefix,
-		Filters:          cloneFilterSet(input.Filters),
-		ExpiresAtMS:      cloneAccessKeyExpiry(input.ExpiresAtMS),
-		AllowedPeerCIDRs: cloneAllowedPeerCIDRs(input.AllowedPeerCIDRs),
-		RPMLimit:         input.RPMLimit,
-		ConcurrencyLimit: concurrencyLimit,
-		CostLimitRules:   rules,
+		KeySuffix:         input.KeySuffix,
+		KeyPrefix:         input.KeyPrefix,
+		Filters:           cloneFilterSet(input.Filters),
+		ExpiresAtMS:       cloneAccessKeyExpiry(input.ExpiresAtMS),
+		AllowedPeerCIDRs:  cloneAllowedPeerCIDRs(input.AllowedPeerCIDRs),
+		RPMLimit:          input.RPMLimit,
+		ConcurrencyLimit:  concurrencyLimit,
+		CostLimitRules:    rules,
+		RecordRequestBody: input.RecordRequestBody,
 	}
 }
 
@@ -535,9 +542,10 @@ func appendExecutionTargets(
 				for _, model := range group.Models {
 					modelMode, supported := target.ModeForModel(clientProtocol, operation, model.ID)
 					if !supported {
-						return fmt.Errorf("compile group %d channel has no route mode for %q/%q model %q", group.ID, clientProtocol, operation, model.ID)
+						// 模型相关路由可排除当前模型，不影响分组中的其他模型和协议。
+						continue
 					}
-					appendExecutionTarget(index, clientProtocol, operation, externalModelName(model), RouteTarget{
+					appendExecutionTarget(index, clientProtocol, operation, model.ExternalName(), RouteTarget{
 						GroupID: group.ID, UpstreamModelID: strings.TrimSpace(model.ID),
 						Mode: modelMode, ResolvedTarget: cloneResolvedTarget(target),
 					})
@@ -647,7 +655,7 @@ func validateCompileInput(input CompileInput) error {
 			if strings.TrimSpace(model.ID) == "" {
 				return fmt.Errorf("group %d model id is required", group.ID)
 			}
-			external := externalModelName(model)
+			external := model.ExternalName()
 			mapping := [2]string{external, strings.TrimSpace(model.ID)}
 			if _, duplicate := seenModels[mapping]; duplicate {
 				return fmt.Errorf("group %d has duplicate model mapping %q -> %q", group.ID, external, model.ID)

@@ -36,9 +36,18 @@ func Vercel() spec.Module {
 			},
 			// Vercel exposes its routing plan, backing provider and billing in every response.
 			ResponseScrub: spec.ResponseScrub{
-				AnyKeys:        []string{"provider_metadata", "generationId"},
+				AnyKeys:        []string{"provider_metadata", "providerMetadata", "generationId"},
 				UsageKeys:      []string{"cost", "market_cost", "gateway_cost", "is_byok", "cost_details"},
-				HeaderPrefixes: []string{"X-Vercel-", "X-Matched-Path"},
+				HeaderPrefixes: []string{"X-Vercel-", "X-Matched-Path", "X-Generation-Id"},
+			},
+			UpstreamRequestID: spec.UpstreamRequestID{
+				PrimaryHeaders: []string{"X-Generation-Id"},
+				BodyPaths: []string{
+					"provider_metadata.gateway.generationId",
+					"providerMetadata.gateway.generationId",
+					"generationId",
+				},
+				FallbackHeaders: []string{"X-Vercel-Id"},
 			},
 			// WS frames carry only standard Responses events (no billing keys), and the
 			// upstream handshake headers never reach the client, so ResponseScrub is not

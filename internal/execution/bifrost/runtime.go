@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ var errKeyPoolDisabled = errors.New("Bifrost key pool is disabled; DirectKey is 
 
 // Runtime owns one long-lived Bifrost Core and executes attempts with explicit credentials.
 type Runtime struct {
+	userAgentFallback         string
 	core                      *core.Bifrost
 	account                   *directAccount
 	registry                  *channel.Registry
@@ -77,6 +79,7 @@ func newConfiguredRuntime(
 }
 
 type runtimeOptions struct {
+	userAgentFallback         string
 	allowPrivateNetwork       bool
 	maxUnaryResponseBodyBytes int64
 	logger                    schemas.Logger
@@ -104,8 +107,8 @@ func NewRuntime(ctx context.Context, registry *channel.Registry) (*RuntimeManage
 
 // NewManagedRuntime creates an unstarted production runtime manager. The
 // application lifecycle must call Start before accepting requests.
-func NewManagedRuntime(registry *channel.Registry) (*RuntimeManager, error) {
-	return newRuntimeManager(runtimeOptions{allowPrivateNetwork: true}, registry)
+func NewManagedRuntime(registry *channel.Registry, userAgentFallback string) (*RuntimeManager, error) {
+	return newRuntimeManager(runtimeOptions{allowPrivateNetwork: true, userAgentFallback: userAgentFallback}, registry)
 }
 
 func newRuntimeShell(options runtimeOptions, registry *channel.Registry) (*Runtime, error) {
@@ -114,6 +117,7 @@ func newRuntimeShell(options runtimeOptions, registry *channel.Registry) (*Runti
 		return nil, fmt.Errorf("initialize execution runtime: channel registry is required")
 	}
 	return &Runtime{
+		userAgentFallback:         options.userAgentFallback,
 		account:                   newDirectAccount(),
 		registry:                  registry,
 		allowPrivate:              options.allowPrivateNetwork,
@@ -143,7 +147,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 	}
 	bifrostCore, err := core.Init(ctx, schemas.BifrostConfig{
 		Account:         r.account,
-		LLMPlugins:      []schemas.LLMPlugin{anthropicUsageStreamHook{}},
+		LLMPlugins:      []schemas.LLMPlugin{usageCaptureHook{}},
 		MCPPlugins:      []schemas.MCPPlugin{},
 		Logger:          r.logger,
 		InitialPoolSize: 64,
@@ -283,8 +287,8 @@ func cloneProviderConfig(source *schemas.ProviderConfig) *schemas.ProviderConfig
 		return nil
 	}
 	clone := *source
-	clone.NetworkConfig.ExtraHeaders = cloneStringMap(source.NetworkConfig.ExtraHeaders)
-	clone.NetworkConfig.BetaHeaderOverrides = cloneBoolMap(source.NetworkConfig.BetaHeaderOverrides)
+	clone.NetworkConfig.ExtraHeaders = maps.Clone(source.NetworkConfig.ExtraHeaders)
+	clone.NetworkConfig.BetaHeaderOverrides = maps.Clone(source.NetworkConfig.BetaHeaderOverrides)
 	if source.ProxyConfig != nil {
 		proxy := *source.ProxyConfig
 		proxy.URL = cloneSecretVar(source.ProxyConfig.URL)
@@ -318,28 +322,6 @@ func cloneSecretVar(source *schemas.SecretVar) *schemas.SecretVar {
 	}
 	clone := *source
 	return &clone
-}
-
-func cloneStringMap(source map[string]string) map[string]string {
-	if source == nil {
-		return nil
-	}
-	clone := make(map[string]string, len(source))
-	for key, value := range source {
-		clone[key] = value
-	}
-	return clone
-}
-
-func cloneBoolMap(source map[string]bool) map[string]bool {
-	if source == nil {
-		return nil
-	}
-	clone := make(map[string]bool, len(source))
-	for key, value := range source {
-		clone[key] = value
-	}
-	return clone
 }
 
 var _ execution.Executor = (*Runtime)(nil)

@@ -18,9 +18,12 @@ import (
 
 	"gpt-load/internal/accessquota"
 	"gpt-load/internal/automodel"
+	channelspec "gpt-load/internal/channel/spec"
+	"gpt-load/internal/codexrecovery"
 	"gpt-load/internal/dialect"
 	"gpt-load/internal/execution"
 	"gpt-load/internal/execution/responsealias"
+	"gpt-load/internal/execution/upstreamid"
 	"gpt-load/internal/health"
 	"gpt-load/internal/protocol"
 	"gpt-load/internal/scheduler"
@@ -29,6 +32,8 @@ import (
 )
 
 var reasonWebsocketCapability = reason{400, "websocket_capability_unavailable", "The selected upstream does not support this WebSocket capability."}
+
+const maxWebsocketPayloadBytes = 10 << 20
 
 func websocketFailureReason(result UpstreamResult) reason {
 	if result.Stream.EndReason == StreamEndRedactionFailed {
@@ -161,6 +166,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		s.cancel()
 		return
 	}
+	recorder.recordRequestBody(key, turn.body)
 	release, failure, err := h.acquireRequestConcurrency(s.ctx, key.ID)
 	if err != nil {
 		reject(limitStateFailureReason(err))
@@ -171,7 +177,6 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		return
 	}
 	releaseRequest = release
-	recorder.accessKeyMultiplier = key.PriceMultiplier
 	recorder.currency = snapshot.Settings.Currency
 	decision, err := h.accessQuota.Check(s.ctx, snapshot, key.ID, h.quotaNow())
 	if err != nil {
@@ -296,7 +301,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		}
 		original = effective
 	}
-	query := scheduler.Query{ClientProtocol: protocol.OpenAIResponses, Operation: execution.OperationResponsesCreate, RouteRequirement: execution.RouteRequirementNative, ResponsesStorePreference: original.metadata.ResponsesStorePreference, ExternalModel: original.metadata.Model, AccessKey: key, AllowedCredentialIDs: make(map[uint]struct{}), AllowedCredentialRefs: make(map[uint]state.CredentialRef)}
+	query := scheduler.Query{ClientProtocol: protocol.OpenAIResponses, Operation: execution.OperationResponsesCreate, RouteRequirement: execution.RouteRequirementNative, ResponsesStorePreference: original.metadata.ResponsesStorePreference, ExternalModel: original.metadata.Model, AdvisorModels: original.metadata.AdvisorModels, AccessKey: key, AllowedCredentialIDs: make(map[uint]struct{}), AllowedCredentialRefs: make(map[uint]state.CredentialRef)}
 	query.ResponsesWebsocket = &original.required
 	groups := scheduler.CandidateGroupIDsForQuery(snapshot, query)
 	for _, ref := range h.registry.CaptureActiveCredentialRefs(groups) {
@@ -309,6 +314,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 	}
 	if len(query.AllowedCredentialIDs) == 0 {
 		value := reasonNoCandidate
+		if scheduler.New(snapshot, h.registry, query).StaticReason() == scheduler.ReasonAdvisorModelUnavailable {
+			value = reasonAdvisorModelUnavailable
+		}
 		if binding == nil {
 			// 只有存在匹配模型和访问范围的候选，却缺少所需 WS 能力时才报能力错误。
 			capabilityQuery := query
@@ -328,6 +336,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		return
 	}
 	affinity := h.resolveRequestAffinity(s.ctx, snapshot, key.ID, protocol.OpenAIResponses, original.metadata.AffinityPrefix, query.AllowedCredentialRefs, original.metadata.PromptCacheKey)
+	lineageSession := h.invalidLineageKey(key.ID, protocol.OpenAIResponses, original.metadata)
 	if requiredRef == nil {
 		query.PreferredCredentialID = affinity.preferredCredentialID
 	}
@@ -342,6 +351,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 	var refreshSelection *scheduler.Selection
 	var refreshRef state.CredentialRef
 	authRefreshUsed := false
+	// 与 HTTP 一致：上游拒绝续接内容后，在同一凭据上重放一次清理后的请求。
+	var encryptedRetry *encryptedContentRecoveryRetry
+	encryptedReplayUsed := false
 	var finishRejectedAttempt func()
 	var finishFailedAttempt func()
 	var parameterOverrideFailure *reason
@@ -351,7 +363,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 			Err: fmt.Errorf("%w: candidate preparation failed", ErrUpstreamProtocol), ErrorSummary: summary,
 			ExecutionError: &execution.ErrorEvidence{Kind: execution.ErrorKindInternal, OriginHint: execution.ErrorOriginInternal,
 				ScopeHint: scope, Code: code, Summary: summary}}
-		decision := judgeUpstreamResult(result, h.now(), health.DecisionContext{Operation: execution.OperationResponsesCreate, Method: http.MethodPost})
+		decision := judgeUpstreamResult(result, h.now(), health.DecisionContext{ErrorRules: selection.Group.ErrorRules, Operation: execution.OperationResponsesCreate, Method: http.MethodPost})
 		index := recorder.recordAttempt(selection, nil, result, decision, started, recorder.now())
 		h.applyGroupDecisionEffect(selection.Group, ref, 0, decision, 0, h.now(), optionalModelValue(selection.UpstreamModelID))
 		if decision.Effect == health.EffectSkipGroup {
@@ -393,6 +405,15 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 			forceCredentialRefresh = currentRef.Version <= refreshRef.Version
 			authRefreshUsed = true
 			refreshSelection = nil
+		} else if encryptedRetry != nil {
+			// 与 HTTP 一致按当前引用重放：上一轮期间凭据可能已刷新，只要求仍是同一身份。
+			selection = encryptedRetry.selection
+			currentRef, exists := h.registry.CredentialRef(selection.CredentialID)
+			if !exists || !sameWebsocketIdentity(currentRef, encryptedRetry.ref) {
+				encryptedRetry = nil
+				continue
+			}
+			ref = currentRef
 		} else {
 			selection, err = iterator.Next()
 			if err != nil {
@@ -428,10 +449,49 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 			iterator.SkipGroup(selection.GroupID)
 			continue
 		}
+		if !scheduler.AdvisorModelsAllowed(selection.Group.Models, effective.metadata.AdvisorModels, key) {
+			if binding != nil || requiredRef != nil {
+				reject(reasonAdvisorModelUnavailable)
+				return
+			}
+			parameterOverrideFailure = &reasonAdvisorModelUnavailable
+			iterator.SkipGroup(selection.GroupID)
+			continue
+		}
 		payload, err = snapshot.RequestRedaction.ApplyWithCipher(payload, redactionCipher)
-		if err != nil || len(payload) > 10<<20 {
+		if err != nil || len(payload) > maxWebsocketPayloadBytes {
 			reject(reasonRedactionFailed)
 			return
+		}
+		lineageKey := codexrecovery.InvalidLineageKey(ref.ID, ref.IdentityGeneration, lineageSession)
+		if encryptedRetry != nil {
+			payload, encryptedRetry = encryptedRetry.body, nil
+		} else if encryptedReplayUsed {
+			// 重放后换号的候选沿用清理后的历史，不再带回已被拒的内容。
+			if cleaned, _, ok, err := codexrecovery.Sanitize(payload, maxWebsocketPayloadBytes); err != nil {
+				reject(reasonRequestTooLarge)
+				return
+			} else if ok {
+				payload = cleaned
+			}
+		} else {
+			// One shared read returns both kinds of rejected continuation state.
+			digests, itemIDs, err := h.invalidLineage.Lookup(s.ctx, lineageKey)
+			h.logLineageFailure(err)
+			if err == nil {
+				if stripped, _, ok, err := codexrecovery.StripEncryptedContentDigests(payload, digests, maxWebsocketPayloadBytes); err != nil {
+					reject(reasonRequestTooLarge)
+					return
+				} else if ok {
+					payload = stripped
+				}
+				if stripped, _, ok, err := codexrecovery.StripHistoryItemIDs(payload, itemIDs, maxWebsocketPayloadBytes); err != nil {
+					reject(reasonRequestTooLarge)
+					return
+				} else if ok {
+					payload = stripped
+				}
+			}
 		}
 		extraBytes := max(0, len(payload)-len(turn.body))
 		if !s.reserveInput(extraBytes) {
@@ -538,7 +598,7 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		recorder.setUsageApplicable(effective.metadata.ObserveUsage)
 		recorder.setPricingMode(effective.metadata.PricingMode)
 		recorder.setUsageDiagnostics(effective.metadata.UsageDiagnostics)
-		recorder.freezeNextAttemptPricing(h.freezeAttemptPricing(selection, effective.metadata, true, key.PriceMultiplier))
+		recorder.freezeNextAttemptPricing(h.freezeAttemptPricing(selection, effective.metadata, true, key))
 		if sequence == 1 {
 			kind := affinity.kind
 			if requiredRef != nil {
@@ -611,7 +671,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 			result.ExecutionError = &execution.ErrorEvidence{Kind: execution.ErrorKindCanceled, OriginHint: execution.ErrorOriginDownstream, Code: "websocket_canceled"}
 		} else if binding != nil {
 			bufferFirstError := startedBound || (newBinding && requiredRef == nil && !binding.capabilities.Multiplex)
-			result = s.runWebsocketAttempt(ctx, cancel, binding, turn.lane, selection, ref, input, recorder, unlock, firstByteDeadline, bufferFirstError)
+			// 共享连接不换号，只压住可在同一凭据上清理后重放的拒绝。
+			bufferRecoverableError := newBinding && requiredRef == nil
+			result = s.runWebsocketAttempt(ctx, cancel, binding, turn.lane, selection, ref, input, recorder, unlock, firstByteDeadline, bufferFirstError, bufferRecoverableError)
 		} else {
 			result.Err = executionFailureError(ctx, wsResult.Error)
 			result.StatusCode = wsResult.Error.StatusCode
@@ -624,13 +686,14 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		cancel()
 		releaseInput()
 		releaseGroup()
-		for _, name := range []string{"X-Request-Id", "Request-Id", "Openai-Request-Id", "X-Oai-Request-Id"} {
-			if value := result.Header.Get(name); value != "" && len(value) <= 1024 {
-				result.UpstreamRequestID = recorder.redactor.String(value, credential.secrets...)
-				break
-			}
+		var idRule channelspec.UpstreamRequestID
+		if h.channels != nil {
+			idRule, _ = h.channels.UpstreamRequestID(selection.ChannelID)
 		}
-		decision := judgeUpstreamResult(result, h.now(), health.DecisionContext{DefaultRateLimitCooldown: fixedCooldown, CredentialRefreshable: selection.Group.ConnectionType == "subscription", Method: http.MethodPost, Operation: execution.OperationResponsesCreate})
+		if value := upstreamid.ResolveHeaders(idRule, result.Header, credential.secrets...); value != "" {
+			result.UpstreamRequestID = recorder.redactor.String(value, credential.secrets...)
+		}
+		decision := judgeUpstreamResult(result, h.now(), health.DecisionContext{ErrorRules: selection.Group.ErrorRules, DefaultRateLimitCooldown: fixedCooldown, CredentialRefreshable: selection.Group.ConnectionType == "subscription", Method: http.MethodPost, Operation: execution.OperationResponsesCreate})
 		var index int
 		if result.Stream.EndReason == StreamEndNone {
 			index = recorder.recordAttempt(selection, credential.secrets, result, decision, started, recorder.now())
@@ -668,6 +731,46 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		// 是否可重放仍由错误规则决定；续接和共享连接不能随某一轮切换身份。
 		retryableTurn := result.DispatchState == execution.DispatchNotSent ||
 			(len(result.Body) > 0 && result.Stream.EndReason == StreamEndSSEError)
+		signal := encryptedContentRecoverySignal(result)
+		if signal == "" {
+			signal = codexrecovery.Classify(string(result.Body))
+		}
+		if signal != "" && !result.Committed {
+			var digests, itemIDs []string
+			if codexrecovery.InvalidEncryptedContentSignal(signal) {
+				digests = codexrecovery.EncryptedContentDigests(payload)
+			}
+			if codexrecovery.InvalidItemIDSignal(signal) {
+				// An item-ID rejection does not invalidate encrypted contents.
+				itemIDs = codexrecovery.HistoryItemIDs(payload)
+			}
+			_, err := h.invalidLineage.Mark(s.ctx, lineageKey, digests, itemIDs)
+			h.logLineageFailure(err)
+			// 新连接首轮在同一凭据上清理后重放一次；已绑定连接只记录拒绝，沿用下方的重连。
+			// 重放遵守错误规则、重试次数与凭据冷却，不满足时按原流程换号或交付错误。
+			if !encryptedReplayUsed && retryableTurn && newBinding && requiredRef == nil &&
+				decision.Retry != health.RetryNone && decision.Effect != health.EffectSkipGroup &&
+				forwardAttempts < limit && s.ctx.Err() == nil {
+				if sanitized, _, ok, err := codexrecovery.Sanitize(payload, maxWebsocketPayloadBytes); err != nil {
+					recorder.bindUsage(index, result.Usage, true)
+					reject(reasonRequestTooLarge)
+					return
+				} else if ok && iterator.ChargeReplay(selection, ref) {
+					encryptedRetry = &encryptedContentRecoveryRetry{selection: selection, ref: ref, body: sanitized}
+					encryptedReplayUsed = true
+					// 串行连接与换号一样重新建连（Codex 等上游出错后即关闭会话）；共享连接沿用当前会话。
+					if binding != nil && !binding.capabilities.Multiplex {
+						_ = binding.session.Close()
+						s.mu.Lock()
+						s.binding = nil
+						s.mu.Unlock()
+						binding = nil
+					}
+					recorder.retryIfAnotherForward(index)
+					continue
+				}
+			}
+		}
 		if retryableTurn && !result.Committed && newBinding &&
 			(binding == nil || !binding.capabilities.Multiplex) && decision.Retry != health.RetryNone &&
 			forwardAttempts < limit && requiredRef == nil && s.ctx.Err() == nil {
@@ -728,7 +831,7 @@ func sameWebsocketIdentity(a, b state.CredentialRef) bool {
 }
 
 func prepareWebsocketPayload(body []byte, original websocketRequest, selection scheduler.Selection) ([]byte, websocketRequest, error) {
-	effectiveBody, _, err := selection.Group.ParameterOverrides.Apply(protocol.OpenAIResponses, execution.OperationResponsesCreate, *original.metadata.Model, body)
+	effectiveBody, _, err := selection.Group.ParameterOverrides.ApplyWithLimit(protocol.OpenAIResponses, execution.OperationResponsesCreate, *original.metadata.Model, body, maxWebsocketPayloadBytes)
 	if err != nil {
 		return nil, original, err
 	}
@@ -747,7 +850,7 @@ func prepareWebsocketPayload(body []byte, original websocketRequest, selection s
 		}
 	}
 	payload, err := json.Marshal(effective.fields)
-	if len(payload) > 10<<20 {
+	if len(payload) > maxWebsocketPayloadBytes {
 		return nil, original, ErrUpstreamProtocol
 	}
 	return payload, effective, err
@@ -928,10 +1031,11 @@ func (output *websocketRedactionOutput) unpack(released []byte) ([][]byte, error
 	return frames, nil
 }
 
-func (s *websocketConnection) runWebsocketAttempt(ctx context.Context, cancel context.CancelFunc, binding *websocketBinding, lane string, selection scheduler.Selection, ref state.CredentialRef, input ForwardInput, recorder *requestRecorder, unlock func(), firstByteDeadline time.Time, bufferFirstError bool) UpstreamResult {
+func (s *websocketConnection) runWebsocketAttempt(ctx context.Context, cancel context.CancelFunc, binding *websocketBinding, lane string, selection scheduler.Selection, ref state.CredentialRef, input ForwardInput, recorder *requestRecorder, unlock func(), firstByteDeadline time.Time, bufferFirstError, bufferRecoverableError bool) UpstreamResult {
 	observer := newStreamEventObserver(input.Dialect, newUsageCaptureBoundary().newStreamForRequest(input.Dialect, input.ObserveUsage))
 	result := UpstreamResult{UpstreamProtocol: protocol.OpenAIResponses}
 	var responseID string
+	var confirmedInterrupt *websocketInterrupt
 	var timedOut atomic.Bool
 	first := newStreamWatchdog(websocketCancelCloser{cancel, &timedOut}, time.Until(firstByteDeadline))
 	if !firstByteDeadline.IsZero() {
@@ -1007,10 +1111,13 @@ func (s *websocketConnection) runWebsocketAttempt(ctx context.Context, cancel co
 			return ErrUpstreamProtocol
 		}
 		var response struct {
-			ID     string `json:"id"`
-			Object string `json:"object"`
-			Model  string `json:"model"`
-			Status string `json:"status"`
+			ID                string `json:"id"`
+			Object            string `json:"object"`
+			Model             string `json:"model"`
+			Status            string `json:"status"`
+			IncompleteDetails struct {
+				Reason string `json:"reason"`
+			} `json:"incomplete_details"`
 		}
 		if len(event.Response) > 0 && json.Unmarshal(event.Response, &response) != nil {
 			return ErrUpstreamProtocol
@@ -1064,7 +1171,10 @@ func (s *websocketConnection) runWebsocketAttempt(ctx context.Context, cancel co
 			recorder.finishTiming()
 		}
 		if providerError {
-			observer.observeError(body, "Upstream WebSocket request failed.")
+			observer.observeError(body, summarizeErrorBody(
+				recorder.redactor, body, "Upstream WebSocket request failed.",
+				resolvedErrorSummarySecretValues(input.APIKey, input.Group.HeaderRules, input.CredentialSecrets...)...,
+			))
 			body = recorder.redactor.Bytes(body, input.CredentialSecrets...)
 			var fields map[string]json.RawMessage
 			if json.Unmarshal(body, &fields) != nil || fields == nil {
@@ -1085,12 +1195,12 @@ func (s *websocketConnection) runWebsocketAttempt(ctx context.Context, cancel co
 				return err
 			}
 		}
-		if response.Model != "" {
+		if response.Model != "" && (!result.ResponseModelMismatch || response.Model != input.UpstreamModelID) {
 			result.UpstreamReportedModel = response.Model
 			result.ResponseModelObserved = true
 			result.ResponseModelMismatch = response.Model != input.UpstreamModelID
 		}
-		if providerError && !result.Committed && bufferFirstError {
+		if providerError && !result.Committed && (bufferFirstError || (bufferRecoverableError && codexrecovery.Classify(string(body)) != "")) {
 			// 先保留已脱敏的错误，待分类及候选选择结束后再决定是否交付。
 			// 失败响应不能登记为后续请求的续接目标。
 			result.Body = append([]byte(nil), body...)
@@ -1110,7 +1220,13 @@ func (s *websocketConnection) runWebsocketAttempt(ctx context.Context, cancel co
 				if !exists {
 					s.parentOrder = append(s.parentOrder, response.ID)
 				}
-				s.parents[response.ID] = websocketParent{lane: lane, complete: observer.sawTerminal && !providerError && observer.terminalDisposition == dialect.StreamEventCompleted, autoSelection: recorder.autoSelection()}
+				interrupted := prior.interrupt != nil && response.Status == "incomplete" && response.IncompleteDetails.Reason == "interrupted"
+				if interrupted && observer.terminalDisposition == dialect.StreamEventIncomplete {
+					confirmedInterrupt = prior.interrupt
+				}
+				s.parents[response.ID] = websocketParent{lane: lane,
+					complete:  observer.sawTerminal && !providerError && (observer.terminalDisposition == dialect.StreamEventCompleted || interrupted),
+					interrupt: prior.interrupt, autoSelection: recorder.autoSelection()}
 				for len(s.parentOrder) > s.handler.websocketLimits.responses {
 					delete(s.parents, s.parentOrder[0])
 					s.parentOrder = s.parentOrder[1:]
@@ -1209,6 +1325,18 @@ func (s *websocketConnection) runWebsocketAttempt(ctx context.Context, cancel co
 	if ownershipErr != nil {
 		result.Err = ownershipErr
 		result.ExecutionError = responseOwnershipEvidence(ownershipErr)
+	}
+	// 原始 incomplete 已交付；只有匹配的中断确认与成功写入均成立，才按正常交互收尾记账。
+	if confirmedInterrupt != nil && result.Stream.EndReason == StreamEndProviderIncomplete &&
+		observer.terminalForwarded && result.Err == nil && result.ExecutionError == nil {
+		select {
+		case <-confirmedInterrupt.done:
+			if confirmedInterrupt.err == nil && ctx.Err() == nil && s.ctx.Err() == nil {
+				result.Stream = StreamObservation{EndReason: StreamEndCleanEOF}
+			}
+		case <-ctx.Done():
+		case <-s.ctx.Done():
+		}
 	}
 	return result
 }

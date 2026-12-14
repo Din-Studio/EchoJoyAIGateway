@@ -1,34 +1,43 @@
 import type { ApiClient } from '@shared/http/client'
 import { InvalidResponseError } from '@shared/http/errors'
+import presets from '@shared/request-redaction-presets.json'
+
+const utf8Encoder = new TextEncoder()
 
 export interface RedactionRule {
   pattern: string
   replacement: string
   mode?: 'replace' | 'encrypt'
 }
+
 export interface RedactionIssue {
   index: number
   error?: string
   warning?: string
 }
-export const redactionPresets = [
-  {
-    key: 'email',
-    pattern: String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`,
-    replacement: '[EMAIL]',
-  },
-  { key: 'phone', pattern: String.raw`\b1[3-9][0-9]{9}\b`, replacement: '[PHONE]' },
-  {
-    key: 'apiKey',
-    pattern: String.raw`\b(?:sk-(?:proj-|ant-)?|gh[pousr]_)[A-Za-z0-9_-]{16,}\b`,
-    replacement: '[API_KEY]',
-  },
-  {
-    key: 'privateKey',
-    pattern: String.raw`-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`,
-    replacement: '[PRIVATE_KEY]',
-  },
-] as const
+
+export type RedactionQuickKind = 'keyword' | 'prefix'
+
+export type PreviewSegment =
+  | { kind: 'text'; text: string }
+  | { kind: 'match'; text: string; rule_index: number; mode: 'encrypt' }
+  | { kind: 'match'; text: string; rule_index: number; mode: 'replace'; replacement: string }
+
+export interface RedactionPreview {
+  match_count: number
+  segments: PreviewSegment[]
+}
+
+export const redactionPresets = presets satisfies (RedactionRule & { key: string })[]
+
+export function buildRedactionRule(kind: RedactionQuickKind, value: string): RedactionRule | null {
+  if (!value.trim()) return null
+  // 字面转义兼容 RE2，中文关键词不附加 ASCII 单词边界。
+  const literal = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = literal + (kind === 'prefix' ? '[A-Za-z0-9_-]{8,}' : '')
+  if (utf8Encoder.encode(pattern).length > 4096) return null
+  return { pattern, replacement: '[REDACTED]', mode: 'encrypt' }
+}
 
 export function readRedactionRules(value: unknown): RedactionRule[] {
   if (!Array.isArray(value)) throw new InvalidResponseError()
@@ -49,6 +58,7 @@ export function readRedactionRules(value: unknown): RedactionRule[] {
     }
   })
 }
+
 export async function validateRedaction(
   client: ApiClient,
   rules: RedactionRule[],
@@ -80,4 +90,63 @@ export async function validateRedaction(
     }
     return issue
   })
+}
+
+function readPreview(value: unknown, text: string, ruleCount: number): RedactionPreview {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('segments' in value) ||
+    !Array.isArray(value.segments) ||
+    !('match_count' in value) ||
+    typeof value.match_count !== 'number' ||
+    !Number.isSafeInteger(value.match_count)
+  )
+    throw new InvalidResponseError()
+  const segments = value.segments.map((row: unknown): PreviewSegment => {
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      !('kind' in row) ||
+      !('text' in row) ||
+      typeof row.text !== 'string'
+    )
+      throw new InvalidResponseError()
+    if (row.kind === 'text') return { kind: 'text', text: row.text }
+    if (
+      row.kind !== 'match' ||
+      !('rule_index' in row) ||
+      typeof row.rule_index !== 'number' ||
+      !Number.isSafeInteger(row.rule_index) ||
+      row.rule_index < 0 ||
+      row.rule_index >= ruleCount ||
+      !('mode' in row)
+    )
+      throw new InvalidResponseError()
+    const match = { kind: 'match' as const, text: row.text, rule_index: row.rule_index }
+    if (row.mode === 'encrypt') return { ...match, mode: 'encrypt' }
+    if (row.mode === 'replace' && 'replacement' in row && typeof row.replacement === 'string')
+      return { ...match, mode: 'replace', replacement: row.replacement }
+    throw new InvalidResponseError()
+  })
+  if (
+    segments.map((part) => part.text).join('') !== text ||
+    segments.filter((part) => part.kind === 'match').length !== value.match_count
+  )
+    throw new InvalidResponseError()
+  return { match_count: value.match_count, segments }
+}
+
+export async function previewRedaction(
+  client: ApiClient,
+  rules: readonly RedactionRule[],
+  text: string,
+  signal: AbortSignal,
+): Promise<RedactionPreview> {
+  const value: unknown = await client.request('/api/settings/request-redaction/preview', {
+    method: 'POST',
+    json: { rules, text },
+    signal,
+  })
+  return readPreview(value, text, rules.length)
 }

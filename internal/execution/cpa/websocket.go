@@ -93,6 +93,14 @@ type observedWebsocketSession struct {
 	handshake subscription.PassiveQuotaSample
 }
 
+func (s *observedWebsocketSession) Interrupt(ctx context.Context, payload []byte) error {
+	sender, ok := s.WebsocketSession.(execution.WebsocketInterrupter)
+	if !ok {
+		return execution.ErrWebsocketInterruptUnsupported
+	}
+	return sender.Interrupt(ctx, payload)
+}
+
 func (s *observedWebsocketSession) ExecuteTurn(ctx context.Context, payload []byte, emit func(context.Context, []byte) error) execution.WebsocketResult {
 	return s.WebsocketSession.ExecuteTurn(ctx, payload, func(ctx context.Context, event []byte) error {
 		observedAt := time.Now()
@@ -142,6 +150,15 @@ func (*codexProviderBridge) openWebsocket(spec execution.AttemptSpec, credential
 }
 
 type codexWebsocketSession struct{ session *codex.WSSession }
+
+func (s *codexWebsocketSession) Interrupt(ctx context.Context, payload []byte) error {
+	err := s.session.Interrupt(ctx, payload)
+	var failure *codex.WSError
+	if errors.As(err, &failure) && failure.Code == "response_not_active" {
+		return execution.ErrWebsocketResponseNotActive
+	}
+	return err
+}
 
 func (s *codexWebsocketSession) Done() <-chan struct{} { return s.session.Done() }
 func (s *codexWebsocketSession) Close() error          { return s.session.Close() }
@@ -206,7 +223,8 @@ func codexWebsocketEvidence(ctx context.Context, err error) *execution.ErrorEvid
 				e.OriginHint = execution.ErrorOriginDownstream
 			}
 		}
-		if strings.EqualFold(failure.UpstreamCode, "model_at_capacity") || strings.EqualFold(failure.UpstreamCode, "model_is_at_capacity") {
+		if !strings.EqualFold(e.Type, "usage_limit_reached") &&
+			(failure.TransientRateLimit || codexModelCapacityCode(failure.UpstreamCode)) {
 			e.Hint = execution.FailureHintCandidateUnavailable
 			e.ScopeHint = execution.ErrorScopeModel
 			// WS 错误未携带生成阶段证据；容量不足不计为额度耗尽，也不据此重放。

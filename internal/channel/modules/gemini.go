@@ -32,6 +32,10 @@ func Gemini() spec.Module {
 				CatalogProviderID: "google",
 				EndpointPolicy:    spec.EndpointSDKDefault,
 			},
+			UpstreamRequestID: spec.UpstreamRequestID{
+				PrimaryHeaders: []string{"X-Goog-Request-Id"},
+				BodyPaths:      []string{"responseId"},
+			},
 			Routes: []spec.Route{
 				spec.NewRoute(protocol.OpenAIImages, execution.OperationImagesGenerate, execution.RouteConverted),
 				spec.NewRoute(protocol.OpenAIEmbeddings, execution.OperationEmbeddingsCreate, execution.RouteConverted),

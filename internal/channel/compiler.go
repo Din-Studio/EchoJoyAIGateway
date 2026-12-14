@@ -3,10 +3,15 @@ package channel
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
+	"unicode"
+
+	"golang.org/x/net/http/httpguts"
 
 	"gpt-load/internal/channel/spec"
 	"gpt-load/internal/execution"
+	platformheader "gpt-load/internal/platform/httpheader"
 	"gpt-load/internal/protocol"
 )
 
@@ -29,7 +34,32 @@ func compileBuiltInModules(channelModules []spec.Module) ([]definition, error) {
 		}
 		definitions = append(definitions, compiled)
 	}
+	if err := validatePartnerSeats(definitions); err != nil {
+		return nil, err
+	}
 	return definitions, nil
+}
+
+// 首席唯一、精选最多 3 家，与对外的合作套餐席位一致。
+const (
+	maxPrincipalPartners = 1
+	maxFeaturedPartners  = 3
+)
+
+func validatePartnerSeats(definitions []definition) error {
+	counts := make(map[PartnerTier]int)
+	for _, compiled := range definitions {
+		if compiled.descriptor.Partner != nil {
+			counts[compiled.descriptor.Partner.Tier]++
+		}
+	}
+	if counts[PartnerPrincipal] > maxPrincipalPartners {
+		return fmt.Errorf("channel registry declares %d principal partners, at most %d allowed", counts[PartnerPrincipal], maxPrincipalPartners)
+	}
+	if counts[PartnerFeatured] > maxFeaturedPartners {
+		return fmt.Errorf("channel registry declares %d featured partners, at most %d allowed", counts[PartnerFeatured], maxFeaturedPartners)
+	}
+	return nil
 }
 
 func compileModuleExtensions(channelModule spec.Module) (compiledExtensions, error) {
@@ -87,6 +117,10 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 	if err != nil {
 		return definition{}, err
 	}
+	partner, err := compilePartner(id, source.Partner, source.Connection.Type)
+	if err != nil {
+		return definition{}, err
+	}
 	icon := strings.TrimSpace(source.Icon)
 	if icon == "" {
 		icon = id
@@ -131,6 +165,10 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 	if err != nil {
 		return definition{}, err
 	}
+	upstreamRequestID, err := compileUpstreamRequestID(id, source.UpstreamRequestID)
+	if err != nil {
+		return definition{}, err
+	}
 
 	fixedBaseURL := ""
 	var fixedTargetConfig json.RawMessage
@@ -161,6 +199,7 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 			SearchTerms:      append([]string(nil), source.SearchTerms...),
 			Description:      source.Description,
 			Notices:          notices,
+			Partner:          partner,
 			ParamFields:      params.descriptors(),
 			CredentialFields: credentials.descriptors(),
 			Connection: ConnectionDescriptor{
@@ -185,6 +224,7 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 		connection:              cloneConnection(source.Connection),
 		capabilities:            cloneCapabilityBindings(source.Capabilities),
 		responseScrub:           responseScrub,
+		upstreamRequestID:       upstreamRequestID,
 		endpointPolicy:          source.Provider.EndpointPolicy,
 		fixedBaseURL:            fixedBaseURL,
 		fixedTargetConfig:       fixedTargetConfig,
@@ -211,6 +251,35 @@ func compileNotices(channelID string, source []spec.Notice) ([]NoticeDescriptor,
 		result = append(result, NoticeDescriptor{ID: notice.ID, Tone: notice.Tone})
 	}
 	return result, nil
+}
+
+func compilePartner(channelID string, source spec.Partner, connectionType spec.ConnectionType) (*PartnerDescriptor, error) {
+	if source == (spec.Partner{}) {
+		return nil, nil
+	}
+	if !source.Tier.Valid() {
+		return nil, fmt.Errorf("channel %q has invalid partner tier %q", channelID, source.Tier)
+	}
+	// 合作推荐只出现在 API 密钥渠道的选择处，订阅账号渠道不参与。
+	if connectionType != spec.ConnectionAPIKey {
+		return nil, fmt.Errorf("channel %q declares a partner on a non-API-key connection", channelID)
+	}
+	if err := validatePartnerSignupURL(source.SignupURL); err != nil {
+		return nil, fmt.Errorf("channel %q has invalid partner signup URL: %w", channelID, err)
+	}
+	return &PartnerDescriptor{Tier: source.Tier, SignupURL: source.SignupURL}, nil
+}
+
+// 注册链接原样展示给浏览器，保留统计用的查询参数，只要求是不带凭据的 HTTPS 绝对地址。
+func validatePartnerSignupURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return fmt.Errorf("must be an absolute HTTPS URL without credentials")
+	}
+	return nil
 }
 
 func validateConnection(source spec.Definition) error {
@@ -553,6 +622,62 @@ func cloneResponseScrub(source spec.ResponseScrub) spec.ResponseScrub {
 		AnyKeys:        append([]string(nil), source.AnyKeys...),
 		UsageKeys:      append([]string(nil), source.UsageKeys...),
 		HeaderPrefixes: append([]string(nil), source.HeaderPrefixes...),
+	}
+}
+
+func compileUpstreamRequestID(channelID string, source spec.UpstreamRequestID) (spec.UpstreamRequestID, error) {
+	if err := validateUpstreamRequestIDHeaders(channelID, "primary_headers", source.PrimaryHeaders); err != nil {
+		return spec.UpstreamRequestID{}, err
+	}
+	if err := validateUpstreamRequestIDHeaders(channelID, "fallback_headers", source.FallbackHeaders); err != nil {
+		return spec.UpstreamRequestID{}, err
+	}
+	seenPaths := make(map[string]struct{}, len(source.BodyPaths))
+	for _, path := range source.BodyPaths {
+		if strings.TrimSpace(path) == "" || strings.TrimSpace(path) != path || containsControlRune(path) {
+			return spec.UpstreamRequestID{}, fmt.Errorf("channel %q has invalid upstream request ID body path %q", channelID, path)
+		}
+		if _, duplicate := seenPaths[path]; duplicate {
+			return spec.UpstreamRequestID{}, fmt.Errorf("channel %q has duplicate upstream request ID body path %q", channelID, path)
+		}
+		seenPaths[path] = struct{}{}
+		segments := strings.Split(path, ".")
+		for _, segment := range segments {
+			if segment == "" || strings.IndexFunc(segment, func(r rune) bool {
+				return unicode.IsSpace(r) || unicode.IsControl(r)
+			}) >= 0 {
+				return spec.UpstreamRequestID{}, fmt.Errorf("channel %q has invalid upstream request ID body path %q", channelID, path)
+			}
+		}
+	}
+	return cloneUpstreamRequestID(source), nil
+}
+
+func validateUpstreamRequestIDHeaders(channelID, field string, values []string) error {
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if value == "" || strings.TrimSpace(value) != value || containsControlRune(value) ||
+			!httpguts.ValidHeaderFieldName(value) || platformheader.IsCredentialName(value) {
+			return fmt.Errorf("channel %q has invalid upstream request ID %s entry %q", channelID, field, value)
+		}
+		lowered := strings.ToLower(value)
+		if _, duplicate := seen[lowered]; duplicate {
+			return fmt.Errorf("channel %q has duplicate upstream request ID %s entry %q", channelID, field, value)
+		}
+		seen[lowered] = struct{}{}
+	}
+	return nil
+}
+
+func containsControlRune(value string) bool {
+	return strings.IndexFunc(value, unicode.IsControl) >= 0
+}
+
+func cloneUpstreamRequestID(source spec.UpstreamRequestID) spec.UpstreamRequestID {
+	return spec.UpstreamRequestID{
+		PrimaryHeaders:  append([]string(nil), source.PrimaryHeaders...),
+		BodyPaths:       append([]string(nil), source.BodyPaths...),
+		FallbackHeaders: append([]string(nil), source.FallbackHeaders...),
 	}
 }
 

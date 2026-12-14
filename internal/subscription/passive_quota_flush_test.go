@@ -12,6 +12,12 @@ import (
 	providerobservation "gpt-load/internal/subscription/providers/observation"
 )
 
+// 纯合并测试不指定观测时间；真实落盘测试通过 FlushPassiveQuotaObservations 校验时序。
+func mergePassiveQuotaSnapshot(raw []byte, windows []providerobservation.QuotaWindow, credits *providerobservation.CreditSummary) (passiveQuotaMerge, error) {
+	merged, _, err := mergePassiveQuota(raw, nil, false, &PassiveQuotaSample{Windows: windows, Credits: credits})
+	return merged, err
+}
+
 func newFlushableCredentialObservation(
 	t *testing.T,
 	manager *CredentialManager,

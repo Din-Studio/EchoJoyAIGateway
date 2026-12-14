@@ -42,14 +42,10 @@ func buildEmbeddingRequest(
 	if err != nil {
 		return nil, err
 	}
-	input, err := embeddingInputMarker(sanitized.Body)
-	if err != nil {
-		return nil, err
-	}
 	return &schemas.BifrostEmbeddingRequest{
 		Provider:       provider,
 		Model:          spec.UpstreamModel,
-		Input:          input,
+		Input:          embeddingInputMarker(),
 		Fallbacks:      nil,
 		RawRequestBody: bytes.Clone(sanitized.Body),
 	}, nil
@@ -67,53 +63,17 @@ func newEmbeddingProbeRequest(
 	return &schemas.BifrostEmbeddingRequest{
 		Provider:       provider,
 		Model:          model,
-		Input:          &schemas.EmbeddingInput{Text: &input},
+		Input:          embeddingInputMarker(),
 		RawRequestBody: body,
 	}
 }
 
-// embeddingInputMarker preserves only the validated input shape needed by
-// Bifrost's typed preflight. The selected provider receives RawRequestBody, so
-// GPT-Load does not impose Go integer bounds on token IDs or rebuild the wire.
-func embeddingInputMarker(body []byte) (*schemas.EmbeddingInput, error) {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(body, &object); err != nil {
-		return nil, fmt.Errorf("decode Embeddings request")
-	}
-	raw := bytes.TrimSpace(object["input"])
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("Embeddings input is required")
-	}
-	if raw[0] == '"' {
-		var text string
-		if err := json.Unmarshal(raw, &text); err != nil {
-			return nil, fmt.Errorf("decode Embeddings text input")
-		}
-		return &schemas.EmbeddingInput{Text: &text}, nil
-	}
-	var values []json.RawMessage
-	if err := json.Unmarshal(raw, &values); err != nil || values == nil {
-		return nil, fmt.Errorf("decode Embeddings array input")
-	}
-	if len(values) == 0 {
-		return &schemas.EmbeddingInput{Texts: []string{}}, nil
-	}
-	first := bytes.TrimSpace(values[0])
-	if len(first) == 0 {
-		return nil, fmt.Errorf("decode Embeddings array input")
-	}
-	switch first[0] {
-	case '"':
-		var texts []string
-		if err := json.Unmarshal(raw, &texts); err != nil {
-			return nil, fmt.Errorf("decode Embeddings text array")
-		}
-		return &schemas.EmbeddingInput{Texts: texts}, nil
-	case '[':
-		return &schemas.EmbeddingInput{Embeddings: [][]int{}}, nil
-	default:
-		return &schemas.EmbeddingInput{Embedding: []int{}}, nil
-	}
+// 请求已由原生方言校验；此非空占位仅供 SDK 1.12 的 typed preflight 使用。
+// Provider 始终发送 RawRequestBody，保持空输入、token 整数及原始 JSON 不变。
+func embeddingInputMarker() []schemas.EmbeddingInputItem {
+	return []schemas.EmbeddingInputItem{{Content: schemas.EmbeddingContent{
+		{Type: schemas.EmbeddingContentPartTypeTokens, Tokens: []int{0}},
+	}}}
 }
 
 func embeddingTypedTarget(
@@ -197,14 +157,16 @@ func (r *Runtime) executeEmbedding(
 	case <-callContext.Done():
 		return unaryContextFailure(requestContext, false)
 	}
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
-		result := unaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		result := unaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 		clearEmbeddingErrorRaw(outcome.err)
 		return result
 	}
 	var materializedHeaders http.Header
 	if large, _ := bifrostContext.Value(schemas.BifrostContextKeyLargeResponseMode).(bool); large {
 		materializedHeaders = responseHeaders(nil, bifrostContext, false)
+		meta.ObserveHeaders(materializedHeaders)
 		body, tooLarge, materializeErr := materializeEmbeddingLargeResponse(
 			bifrostContext,
 			r.unaryResponseBodyLimit(spec),
@@ -213,17 +175,19 @@ func (r *Runtime) executeEmbedding(
 			return unaryContextFailure(requestContext, false)
 		}
 		if tooLarge {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindInternal,
 				"upstream response exceeds size limit",
 			)
 		}
 		if materializeErr != nil {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindProvider,
 				"read upstream Embeddings response",
 			)
@@ -234,18 +198,20 @@ func (r *Runtime) executeEmbedding(
 			len(body),
 		)
 		if headerErr != nil {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindProvider,
 				"unsupported Embeddings response encoding",
 			)
 		}
 		decoded, err := materializedEmbeddingResponse(body)
 		if err != nil {
-			return startedUnaryFailure(
+			return startedUnaryFailureWithRequestID(
 				http.StatusOK,
 				materializedHeaders,
+				meta.RequestID(),
 				execution.ErrorKindProvider,
 				"decode upstream Embeddings response",
 			)
@@ -259,13 +225,13 @@ func (r *Runtime) executeEmbedding(
 	headers := materializedHeaders
 	if headers == nil {
 		headers = responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
+		meta.ObserveHeaders(headers)
 	}
-	scrubber := r.responseScrubber(spec)
-	scrubber.scrubHeaders(headers)
 	if !ok {
-		return startedUnaryFailure(
+		return startedUnaryFailureWithRequestID(
 			http.StatusOK,
 			headers,
+			meta.RequestID(),
 			execution.ErrorKindInternal,
 			"execution runtime returned no raw Embeddings response",
 		)
@@ -274,18 +240,22 @@ func (r *Runtime) executeEmbedding(
 	// alias projection and gateway processing.
 	outcome.response.Data = nil
 	if spec.Operation == execution.OperationProbe && !validEmbeddingProbeResponse(body) {
-		return startedUnaryFailure(
+		return startedUnaryFailureWithRequestID(
 			http.StatusOK,
 			headers,
+			meta.RequestID(),
 			execution.ErrorKindProvider,
 			"upstream returned an invalid Embeddings probe response",
 		)
 	}
+	if headers.Get("Content-Encoding") == "" {
+		meta.ObserveJSONBody(body)
+	}
 	model := openAIResponseModel(body, "")
-	if rewrite := nativeResponseRewrite(spec, scrubber); spec.Operation != execution.OperationProbe && rewrite != nil {
+	if rewrite := nativeResponseRewrite(spec, meta.Scrubber()); spec.Operation != execution.OperationProbe && rewrite != nil {
 		rewritten, err := rewrite(body)
 		if err != nil {
-			return startedUnaryFailure(http.StatusOK, headers, execution.ErrorKindInternal, "rewrite Embeddings response")
+			return startedUnaryFailureWithRequestID(http.StatusOK, headers, meta.RequestID(), execution.ErrorKindInternal, "rewrite Embeddings response")
 		}
 		if !bytes.Equal(rewritten, body) {
 			httpheader.StripRepresentationMetadata(headers)
@@ -299,7 +269,7 @@ func (r *Runtime) executeEmbedding(
 		Header:            headers,
 		Body:              body,
 		Model:             model,
-		UpstreamRequestID: upstreamRequestID(headers),
+		UpstreamRequestID: meta.RequestID(),
 	}
 }
 

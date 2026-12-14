@@ -56,7 +56,7 @@ func TestResolveAutomaticPriceForIdentityUsesVolcengineOfficialSupplement(t *tes
 	if !ok || match.providerID != "volcengine" ||
 		match.source != ModelPriceMatchSourceChannelCatalogProvider || match.cost == nil ||
 		!match.cost.Prices.Input.Set ||
-		match.cost.Prices.Input.NanoUSDPerMillion != 889_902_497 {
+		match.cost.Prices.Input.NanoUSDPerMillion != 890_600_000 {
 		t.Fatalf("Volcengine official price match = %#v, %t", match, ok)
 	}
 }

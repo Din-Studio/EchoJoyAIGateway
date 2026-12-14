@@ -1,3 +1,4 @@
+import { readErrorRules, type ErrorRule } from '@shared/error-rules'
 import { readRedactionRules, type RedactionRule } from './request-redaction'
 import {
   readJev,
@@ -32,6 +33,7 @@ export const settingNumbers = {
 } as const
 export type SettingNumber = keyof typeof settingNumbers
 export const settingSwitches = [
+  'default_access_key_record_request_body',
   'affinity_enabled',
   'responses_websocket_enabled',
   'empty_response_retry',
@@ -77,9 +79,11 @@ export type SettingsValues = Record<SettingNumber, number> &
     jev: JevConfig
     request_redaction: RedactionRule[]
     request_audit: AuditConfig
+    error_rules: ErrorRule[]
   }
 export type SettingKey = keyof SettingsValues
 export const settingKeys: readonly SettingKey[] = [
+  'error_rules',
   'route_strategy',
   'public_base_url',
   'gateway_name',
@@ -177,6 +181,7 @@ function readSettings(value: unknown): SettingsData {
     auditAccessKeys: readAuditAccessKeys(row.audit_access_keys),
     requestAuditPreset: readAudit(row.request_audit_preset),
     values: {
+      error_rules: readErrorRules(values.error_rules ?? []),
       ...numbers,
       ...switches,
       route_strategy: oneOf(values.route_strategy, routeStrategies),

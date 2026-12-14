@@ -61,9 +61,9 @@ func (d *GeminiEmbeddings) InspectRequest(request *ParsedRequest) (RequestMetada
 // 同时剥离不能发往上游的控制字段。
 func (d *GeminiEmbeddings) SanitizeRequestForAttempt(
 	request *ParsedRequest,
-	model string,
+	model, bodyModel string,
 ) (*ParsedRequest, error) {
-	rewritten, err := d.rewriteRequest(request, model, true)
+	rewritten, err := d.rewriteRequest(request, model, bodyModel, true)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +74,7 @@ func (d *GeminiEmbeddings) SanitizeRequestForAttempt(
 }
 
 func (d *GeminiEmbeddings) RewriteRequestModel(request *ParsedRequest, model string) (*ParsedRequest, error) {
-	return d.rewriteRequest(request, model, false)
+	return d.rewriteRequest(request, model, "models/"+model, false)
 }
 
 // RewriteResponseModel 原样返回响应：Gemini embedding 响应不携带模型名。
@@ -87,7 +87,7 @@ func (*GeminiEmbeddings) RewriteResponseModel(body []byte, model string) ([]byte
 
 func (d *GeminiEmbeddings) rewriteRequest(
 	request *ParsedRequest,
-	model string,
+	model, bodyModel string,
 	stripControls bool,
 ) (*ParsedRequest, error) {
 	if err := validateModelRewriteTarget(model, true); err != nil {
@@ -114,7 +114,7 @@ func (d *GeminiEmbeddings) rewriteRequest(
 			}
 		}
 	}
-	resourceName, err := json.Marshal("models/" + model)
+	resourceName, err := json.Marshal(bodyModel)
 	if err != nil {
 		return nil, fmt.Errorf("encode %s model: %w", d.Protocol(), err)
 	}
@@ -122,7 +122,8 @@ func (d *GeminiEmbeddings) rewriteRequest(
 		if err := rewriteGeminiBatchRequestModels(object, resourceName); err != nil {
 			return nil, fmt.Errorf("rewrite %s request: %w", d.Protocol(), err)
 		}
-	} else if _, exists := object["model"]; exists {
+	}
+	if _, exists := object["model"]; exists && (!batch || bodyModel == "") {
 		object["model"] = resourceName
 	}
 	body, err := json.Marshal(object)

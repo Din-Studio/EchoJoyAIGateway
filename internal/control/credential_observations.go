@@ -11,11 +11,13 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"gpt-load/internal/channel"
 	app_errors "gpt-load/internal/platform/errors"
 	"gpt-load/internal/pricing"
 	"gpt-load/internal/requestlog"
+	"gpt-load/internal/state"
 	"gpt-load/internal/storage/models"
 	providerobservation "gpt-load/internal/subscription/providers/observation"
 	subscriptionruntime "gpt-load/internal/subscription/runtime"
@@ -81,12 +83,19 @@ type ObservationWindowUsage struct {
 }
 
 type CredentialObservationSnapshot struct {
-	Plan                  ObservationPlanSummary             `json:"plan_summary"`
-	Account               *ObservationAccountSummary         `json:"account_summary,omitempty"`
-	QuotaWindows          []ObservationQuotaWindow           `json:"quota_windows"`
-	Credits               *providerobservation.CreditSummary `json:"credits,omitempty"`
-	ResetCreditsAvailable *int64                             `json:"reset_credits_available,omitempty"`
-	ResetCredits          []ObservationResetCredit           `json:"reset_credits,omitempty"`
+	Subscription          *providerobservation.SubscriptionSummary `json:"subscription,omitempty"`
+	Plan                  ObservationPlanSummary                   `json:"plan_summary"`
+	Account               *ObservationAccountSummary               `json:"account_summary,omitempty"`
+	QuotaWindows          []ObservationQuotaWindow                 `json:"quota_windows"`
+	Credits               *providerobservation.CreditSummary       `json:"credits,omitempty"`
+	ResetCreditsAvailable *int64                                   `json:"reset_credits_available,omitempty"`
+	ResetCredits          []ObservationResetCredit                 `json:"reset_credits,omitempty"`
+}
+
+// credentialObservationSnapshotRecord 将窗口时序留在持久化边界，管理 API 不暴露。
+type credentialObservationSnapshotRecord struct {
+	CredentialObservationSnapshot
+	QuotaWindowObservedAtMS []providerobservation.QuotaWindowObservationTimes `json:"quota_window_observed_at_ms,omitempty"`
 }
 
 type CredentialObservationResponse struct {
@@ -266,6 +275,8 @@ func (s *Service) refreshCredentialObservationOnce(
 	if err != nil {
 		return CredentialObservationResponse{}, app_errors.ErrInternalServer
 	}
+	// 恢复不得覆盖本次额度请求在途期间产生的新拒绝。
+	observationStartedMS := s.now().UTC().UnixMilli()
 	observation, observeErr := s.observeSubscriptionAccount(observeContext, channelID, preparedCredential, target)
 	authRefreshVersion := previous.LastAuthRefreshSecretVersion
 	if subscriptionUpstreamHTTPStatus(observeErr) == http.StatusUnauthorized &&
@@ -305,7 +316,17 @@ func (s *Service) refreshCredentialObservationOnce(
 		}
 		version := refreshed.SecretVersion
 		authRefreshVersion = &version
+		observationStartedMS = s.now().UTC().UnixMilli()
 		observation, observeErr = s.observeSubscriptionAccount(observeContext, channelID, preparedCredential, target)
+	}
+	// 额度证据时间取最终响应返回时刻，不能把后续等待锁的时间算入观测时间。
+	completedMS := s.now().UTC().UnixMilli()
+	if completedMS < attemptMS {
+		completedMS = attemptMS
+	}
+	quotaObservedMS := completedMS
+	if !observation.QuotaObservedAt.IsZero() {
+		quotaObservedMS = max(attemptMS, min(completedMS, observation.QuotaObservedAt.UnixMilli()))
 	}
 	// 网络请求期间允许编辑分组；迟到结果不得写入新目标的观测或运行态。
 	s.writeMu.Lock()
@@ -339,98 +360,223 @@ func (s *Service) refreshCredentialObservationOnce(
 			"observation_upstream_failed", "refresh subscription information", nil,
 		)
 	}
-	var snapshot CredentialObservationSnapshot
-	if err := json.Unmarshal(observation.Payload, &snapshot); err != nil || snapshot.QuotaWindows == nil {
-		return s.recordCredentialObservationFailure(
-			ctx, credential, previous, attemptMS,
-			"observation_payload_invalid", "normalize subscription information", nil,
-		)
+	var parsedSnapshot credentialObservationSnapshotRecord
+	if err := json.Unmarshal(observation.Payload, &parsedSnapshot); err != nil || parsedSnapshot.QuotaWindows == nil {
+		return s.recordCredentialObservationFailure(ctx, credential, previous, attemptMS,
+			"observation_payload_invalid", "normalize subscription information", nil)
 	}
-	version := previous.ObservationVersion + 1
-	if previous.ObservationVersion == 0 {
-		version = 1
-	}
-	state := models.CredentialObservationFresh
-	lastErrorCode := ""
-	var previousSnapshot CredentialObservationSnapshot
-	previousSnapshotOK := len(previous.SnapshotJSON) > 0 &&
-		json.Unmarshal(previous.SnapshotJSON, &previousSnapshot) == nil
-	previousQuotaFresh := previousSnapshotOK && previous.State == models.CredentialObservationFresh
-	if observation.Partial {
-		lastErrorCode = "observation_partial"
-		if previousSnapshotOK {
-			if observation.AccountObserved {
-				snapshot.Plan = mergeObservationPlanSummary(previousSnapshot.Plan, snapshot.Plan)
-				snapshot.Account = mergeObservationAccountSummary(previousSnapshot.Account, snapshot.Account)
-			} else {
-				snapshot.Plan = previousSnapshot.Plan
-				snapshot.Account = previousSnapshot.Account
+	var recoveryRef state.CredentialRef
+	var recovered bool
+	// PG 行锁保护跨副本基线；本地凭据锁只保护本副本目标与额度投影。
+	finish := func(tx *gorm.DB) (CredentialObservationResponse, error) {
+		var current models.Credential
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&current, "id = ?", credentialID).Error; err != nil {
+			return CredentialObservationResponse{}, err
+		}
+		if current.GroupID != credential.GroupID || current.IdentityFingerprint != credential.IdentityFingerprint {
+			return CredentialObservationResponse{}, app_errors.ErrInternalServer
+		}
+		var latest models.CredentialObservation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Take(&latest, "credential_id = ?", credentialID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return CredentialObservationResponse{}, err
+		}
+		previous = latest
+		snapshot := parsedSnapshot
+		freshWindows := providerQuotaWindows(snapshot.QuotaWindows)
+		if !observation.QuotaObservedAt.IsZero() {
+			snapshot.QuotaWindowObservedAtMS = make([]providerobservation.QuotaWindowObservationTimes, len(snapshot.QuotaWindows))
+			for index := range snapshot.QuotaWindows {
+				snapshot.QuotaWindowObservedAtMS[index] = providerobservation.QuotaWindowObservationTimes{
+					Usage: quotaObservedMS, State: quotaObservedMS, Reset: quotaObservedMS,
+				}
 			}
 		}
-	}
-	switch {
-	case len(observation.ObservedQuotaScopes) > 0:
-		currentQuotaData := observation.QuotaObserved || len(snapshot.QuotaWindows) > 0
-		var previousQuotaWindows []ObservationQuotaWindow
-		if previousQuotaFresh {
-			previousQuotaWindows = previousSnapshot.QuotaWindows
+		if len(observation.ObservedQuotaScopes) > 0 {
+			covered, _ := mergeObservationQuotaWindows(nil, snapshot.QuotaWindows, observation.ObservedQuotaScopes)
+			freshWindows = providerQuotaWindows(covered)
+		} else if observation.Partial && !observation.QuotaObserved {
+			freshWindows = nil
 		}
-		var preservedPrevious bool
-		snapshot.QuotaWindows, preservedPrevious = mergeObservationQuotaWindows(
-			previousQuotaWindows,
-			snapshot.QuotaWindows,
-			observation.ObservedQuotaScopes,
-		)
+		version := previous.ObservationVersion + 1
+		if previous.ObservationVersion == 0 {
+			version = 1
+		}
+		state := models.CredentialObservationFresh
+		lastErrorCode := ""
+		var previousSnapshot struct {
+			credentialObservationSnapshotRecord
+			LegacyQuotaObservedAtMS *int64 `json:"quota_observed_at_ms"`
+		}
+		previousSnapshotOK := len(previous.SnapshotJSON) > 0 &&
+			json.Unmarshal(previous.SnapshotJSON, &previousSnapshot) == nil
+		previousQuotaFresh := previousSnapshotOK && previous.State == models.CredentialObservationFresh
+		var previousWindowMS int64
+		if previous.ObservedAtMS != nil {
+			previousWindowMS = *previous.ObservedAtMS
+		}
+		if previousSnapshot.LegacyQuotaObservedAtMS != nil {
+			previousWindowMS = *previousSnapshot.LegacyQuotaObservedAtMS
+		}
+		// 未提供独立额度时间的渠道整快照沿用跨副本时序保护：
+		// 等待行锁期间若有更新或同毫秒的 fresh 样本已落盘，不覆盖也不触发恢复。
+		if observation.QuotaObservedAt.IsZero() && previousQuotaFresh &&
+			previous.IdentityFingerprint == credential.IdentityFingerprint && completedMS <= previousWindowMS {
+			return mapCredentialObservation(previous), nil
+		}
+		if previousSnapshotOK && previous.IdentityFingerprint == credential.IdentityFingerprint &&
+			previousSnapshot.Subscription != nil &&
+			snapshot.Subscription != nil && snapshot.Subscription.State == "error" {
+			snapshot.Subscription.PeriodEndMS = previousSnapshot.Subscription.PeriodEndMS
+			snapshot.Subscription.WillRenew = previousSnapshot.Subscription.WillRenew
+		}
+		if observation.Partial {
+			lastErrorCode = "observation_partial"
+			if previousSnapshotOK {
+				if observation.AccountObserved {
+					snapshot.Plan = mergeObservationPlanSummary(previousSnapshot.Plan, snapshot.Plan)
+					snapshot.Account = mergeObservationAccountSummary(previousSnapshot.Account, snapshot.Account)
+				} else {
+					snapshot.Plan = previousSnapshot.Plan
+					snapshot.Account = previousSnapshot.Account
+				}
+			}
+		}
 		switch {
-		case preservedPrevious:
-		case !observation.Partial || currentQuotaData:
-		default:
+		case len(observation.ObservedQuotaScopes) > 0:
+			currentQuotaData := observation.QuotaObserved || len(snapshot.QuotaWindows) > 0
+			var previousQuotaWindows []ObservationQuotaWindow
+			if previousQuotaFresh {
+				previousQuotaWindows = previousSnapshot.QuotaWindows
+			}
+			var preservedPrevious bool
+			snapshot.QuotaWindows, preservedPrevious = mergeObservationQuotaWindows(
+				previousQuotaWindows,
+				snapshot.QuotaWindows,
+				observation.ObservedQuotaScopes,
+			)
+			switch {
+			case preservedPrevious:
+			case !observation.Partial || currentQuotaData:
+			default:
+				state = models.CredentialObservationStale
+			}
+		case observation.Partial && !observation.QuotaObserved && previousQuotaFresh:
+			snapshot.QuotaWindows = previousSnapshot.QuotaWindows
+			snapshot.QuotaWindowObservedAtMS = previousSnapshot.QuotaWindowObservedAtMS
+			snapshot.Credits = previousSnapshot.Credits
+			snapshot.ResetCreditsAvailable = previousSnapshot.ResetCreditsAvailable
+			snapshot.ResetCredits = previousSnapshot.ResetCredits
+		case observation.Partial && !observation.QuotaObserved:
 			state = models.CredentialObservationStale
 		}
-	case observation.Partial && !observation.QuotaObserved && previousQuotaFresh:
-		snapshot.QuotaWindows = previousSnapshot.QuotaWindows
-		snapshot.Credits = previousSnapshot.Credits
-		snapshot.ResetCreditsAvailable = previousSnapshot.ResetCreditsAvailable
-		snapshot.ResetCredits = previousSnapshot.ResetCredits
-	case observation.Partial && !observation.QuotaObserved:
-		state = models.CredentialObservationStale
-	}
-	// The observation time is when this result was actually obtained, not when
-	// the attempt started: a slow refresh would otherwise be stamped older
-	// than passive samples captured while it was still in flight, letting them
-	// overwrite it. Keeping updated_at_ms on the same instant also guarantees
-	// the passive writer's compare-and-set token changes on every active write.
-	completedMS := s.now().UTC().UnixMilli()
-	if completedMS < attemptMS {
-		completedMS = attemptMS
-	}
-	if !observation.Partial || observation.QuotaObserved {
-		if snapshot.Credits == nil && channelID == channel.Codex {
-			// 点数缺失也保留时间，阻止较早请求恢复本次刷新已清除的余额。
-			snapshot.Credits = &providerobservation.CreditSummary{}
+		if !observation.Partial || observation.QuotaObserved {
+			if snapshot.Credits == nil && channelID == channel.Codex {
+				// 点数缺失也保留时间，阻止较早请求恢复本次刷新已清除的余额。
+				snapshot.Credits = &providerobservation.CreditSummary{}
+			}
+			if snapshot.Credits != nil {
+				snapshot.Credits.ObservedAtMS = &quotaObservedMS
+			}
 		}
-		if snapshot.Credits != nil {
-			snapshot.Credits.ObservedAtMS = &completedMS
+		observedMS := quotaObservedMS
+		if observation.Partial && !observation.QuotaObserved && len(observation.ObservedQuotaScopes) == 0 && previousWindowMS > 0 {
+			observedMS = previousWindowMS
 		}
+		// 附加查询结束或等待行锁之前，被动观测或其他副本可能已经落库。
+		// 提供了额度响应时间的查询按窗口与字段组逐项比较，同毫秒保留已落盘值；
+		// 缺少逐窗口数组的旧快照回退到行窗口基线，避免误覆盖或误恢复。
+		if previousSnapshotOK && previous.IdentityFingerprint == credential.IdentityFingerprint {
+			if !observation.QuotaObservedAt.IsZero() && previousQuotaFresh && previousWindowMS >= quotaObservedMS {
+				previousWindows := providerQuotaWindows(previousSnapshot.QuotaWindows)
+				for index, current := range freshWindows {
+					position := providerobservation.MatchQuotaWindow(previousWindows, current)
+					if position < 0 || providerobservation.MatchQuotaWindow(freshWindows, current) != index {
+						continue
+					}
+					var storedTimes providerobservation.QuotaWindowObservationTimes
+					if len(previousSnapshot.QuotaWindowObservedAtMS) > 0 {
+						if position >= len(previousSnapshot.QuotaWindowObservedAtMS) {
+							continue
+						}
+						storedTimes = previousSnapshot.QuotaWindowObservedAtMS[position]
+					} else {
+						storedTimes = providerobservation.QuotaWindowObservationTimes{
+							Usage: previousWindowMS, State: previousWindowMS, Reset: previousWindowMS,
+						}
+					}
+					stored := previousSnapshot.QuotaWindows[position]
+					window := &snapshot.QuotaWindows[index]
+					times := &snapshot.QuotaWindowObservedAtMS[index]
+					if storedTimes.Usage >= quotaObservedMS {
+						window.Used, window.Limit = stored.Used, stored.Limit
+						window.Remaining, window.Utilization = stored.Remaining, stored.Utilization
+						times.Usage = storedTimes.Usage
+						freshWindows[index].State = ""
+					}
+					if storedTimes.State >= quotaObservedMS {
+						window.State, times.State = stored.State, storedTimes.State
+						freshWindows[index].State = ""
+					}
+					if storedTimes.Reset >= quotaObservedMS {
+						window.ResetAtMS, times.Reset = stored.ResetAtMS, storedTimes.Reset
+					}
+					// 重置时间更新不影响主动用量的恢复判定。
+					observedMS = max(observedMS, times.Usage, times.State, times.Reset)
+				}
+			}
+			if credits := previousSnapshot.Credits; credits != nil && credits.ObservedAtMS != nil &&
+				*credits.ObservedAtMS >= quotaObservedMS {
+				snapshot.Credits = credits
+			}
+		}
+		encoded, err := json.Marshal(snapshot)
+		if err != nil {
+			return CredentialObservationResponse{}, app_errors.ErrInternalServer
+		}
+		row := models.CredentialObservation{
+			CredentialID: credential.ID, IdentityFingerprint: credential.IdentityFingerprint,
+			SchemaVersion: 1, ObservationVersion: version, SnapshotJSON: models.JSON(encoded),
+			State: state, ObservedAtMS: &observedMS,
+			LastAttemptAtMS: &attemptMS,
+			LastErrorCode:   lastErrorCode, UpdatedAtMS: completedMS,
+		}
+		if err := tx.Save(&row).Error; err != nil {
+			return CredentialObservationResponse{}, err
+		}
+		response := mapCredentialObservation(row)
+		if mode != observationRefreshAfterReset && previousQuotaFresh &&
+			previous.IdentityFingerprint == credential.IdentityFingerprint &&
+			providerobservation.QuotaRecovered(providerQuotaWindows(previousSnapshot.QuotaWindows), freshWindows) {
+			recoveryRef, recovered = s.registry.CredentialRef(credentialID)
+		}
+		return response, nil
 	}
-	encoded, err := json.Marshal(snapshot)
-	if err != nil {
-		return CredentialObservationResponse{}, app_errors.ErrInternalServer
+	var response CredentialObservationResponse
+	var finishErr error
+	s.mutations.Do(credentialID, func() {
+		finishErr = s.withBookkeepingTransaction(ctx, func(tx *gorm.DB) error {
+			var err error
+			response, err = finish(tx)
+			return err
+		})
+		if finishErr == nil {
+			s.applyCredentialQuotaObservation(credentialID, &response)
+		}
+	})
+	if finishErr == nil {
+		if recovered {
+			if _, err := s.sharedHealth.RestoreObservedQuota(ctx, recoveryRef, observationStartedMS); err != nil {
+				logrus.WithError(err).WithField("credential_id", credentialID).Warn("Shared quota recovery unavailable; applying locally")
+				s.mutations.Do(credentialID, func() {
+					if current, ok := s.registry.CredentialRef(credentialID); ok && current.IdentityGeneration == recoveryRef.IdentityGeneration && current.QuotaCooldownGeneration == recoveryRef.QuotaCooldownGeneration {
+						s.registry.RestoreObservedQuotaCooldowns(credentialID, observationStartedMS)
+					}
+				})
+			}
+		}
+		s.enrichCredentialObservationUsage(ctx, credentialID, &response)
 	}
-	row := models.CredentialObservation{
-		CredentialID: credential.ID, IdentityFingerprint: credential.IdentityFingerprint,
-		SchemaVersion: 1, ObservationVersion: version, SnapshotJSON: models.JSON(encoded),
-		State: state, ObservedAtMS: &completedMS,
-		LastAttemptAtMS: &attemptMS,
-		LastErrorCode:   lastErrorCode, UpdatedAtMS: completedMS,
-	}
-	if err := s.upsertCredentialObservation(ctx, row); err != nil {
-		return CredentialObservationResponse{}, err
-	}
-	response := mapCredentialObservation(row)
-	s.applyCredentialQuotaObservation(credentialID, &response)
-	s.enrichCredentialObservationUsage(ctx, credentialID, &response)
-	return response, nil
+	return response, finishErr
 }
 
 func mergeObservationPlanSummary(previous, current ObservationPlanSummary) ObservationPlanSummary {
@@ -739,6 +885,11 @@ func mapCredentialObservation(row models.CredentialObservation) CredentialObserv
 		var snapshot CredentialObservationSnapshot
 		if json.Unmarshal(row.SnapshotJSON, &snapshot) == nil {
 			response.Snapshot = &snapshot
+			// 存储分别保留额度和点数的时间，界面仍只展示最近一次观测。
+			if credits := snapshot.Credits; credits != nil && credits.ObservedAtMS != nil &&
+				(response.ObservedAtMS == nil || *credits.ObservedAtMS > *response.ObservedAtMS) {
+				response.ObservedAtMS = credits.ObservedAtMS
+			}
 		}
 	}
 	return response
@@ -840,6 +991,7 @@ func (s *Service) enrichCredentialActivityIDs(ctx context.Context, items []Crede
 			continue
 		}
 		items[index].LastUsedAtMS = activity.LastUsedAtMS
+		items[index].LastFailureSummary = activity.LastFailureSummary
 		items[index].DailyUsage = &CredentialDailyUsageResponse{
 			WindowSeconds: int64(credentialDailyUsageWindow / time.Second),
 			SuccessCount:  activity.SuccessCount,

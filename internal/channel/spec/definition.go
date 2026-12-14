@@ -18,6 +18,8 @@ const (
 	Claude           ID = "claude"
 	Antigravity      ID = "antigravity"
 	Grok             ID = "grok"
+	Muse             ID = "muse"
+	Devin            ID = "devin"
 	Anthropic        ID = "anthropic"
 	Gemini           ID = "gemini"
 	AzureOpenAI      ID = "azure_openai"
@@ -49,6 +51,7 @@ const (
 	Cohere           ID = "cohere"
 	OpenCodeGo       ID = "opencode_go"
 	OpenCodeZen      ID = "opencode_zen"
+	Modelflare       ID = "modelflare"
 )
 
 // ProviderKind is the single dispatch key used to resolve a ProviderAdapter.
@@ -60,6 +63,8 @@ const (
 	ProviderClaude               ProviderKind = "claude"
 	ProviderAntigravity          ProviderKind = "antigravity"
 	ProviderGrok                 ProviderKind = "grok"
+	ProviderMuse                 ProviderKind = "muse"
+	ProviderDevin                ProviderKind = "devin"
 	ProviderAnthropic            ProviderKind = "anthropic"
 	ProviderGemini               ProviderKind = "gemini"
 	ProviderMultiProtocolGateway ProviderKind = "multi_protocol_gateway"
@@ -73,6 +78,7 @@ const (
 	ProviderJev                  ProviderKind = "jev"
 	ProviderGroq                 ProviderKind = "groq"
 	ProviderXAI                  ProviderKind = "xai"
+	ProviderAlibaba              ProviderKind = "alibaba"
 )
 
 // NoticeID identifies one code-owned, frontend-localized channel notice.
@@ -104,6 +110,28 @@ type Notice struct {
 	Tone NoticeTone
 }
 
+// PartnerTier 是渠道预设的商业合作档位，只决定管理界面选择渠道时的位置与标识，
+// 不参与调度、健康、计费或搜索排序。
+type PartnerTier string
+
+const (
+	PartnerPrincipal PartnerTier = "principal"
+	PartnerFeatured  PartnerTier = "featured"
+	PartnerStandard  PartnerTier = "standard"
+)
+
+// Valid reports whether the partner tier is part of the public channel contract.
+func (tier PartnerTier) Valid() bool {
+	return tier == PartnerPrincipal || tier == PartnerFeatured || tier == PartnerStandard
+}
+
+// Partner 声明合作档位与注册链接；零值表示非合作渠道。合作到期时清空即可，
+// 预设本身保留。
+type Partner struct {
+	Tier      PartnerTier
+	SignupURL string
+}
+
 // Valid reports whether the provider adapter key is recognized.
 func (kind ProviderKind) Valid() bool {
 	switch kind {
@@ -112,6 +140,8 @@ func (kind ProviderKind) Valid() bool {
 		ProviderClaude,
 		ProviderAntigravity,
 		ProviderGrok,
+		ProviderMuse,
+		ProviderDevin,
 		ProviderAnthropic,
 		ProviderGemini,
 		ProviderMultiProtocolGateway,
@@ -124,7 +154,8 @@ func (kind ProviderKind) Valid() bool {
 		ProviderOpenRouter,
 		ProviderJev,
 		ProviderGroq,
-		ProviderXAI:
+		ProviderXAI,
+		ProviderAlibaba:
 		return true
 	default:
 		return false
@@ -241,6 +272,26 @@ func (s ResponseScrub) Empty() bool {
 	return len(s.AnyKeys) == 0 && len(s.UsageKeys) == 0 && len(s.HeaderPrefixes) == 0
 }
 
+// UpstreamRequestID declares channel-specific response locations that carry
+// an upstream request or generation identifier.
+// Resolution precedence: PrimaryHeaders -> standard headers -> BodyPaths -> FallbackHeaders.
+type UpstreamRequestID struct {
+	// PrimaryHeaders are read before response scrubbing and take precedence over
+	// standard headers and body paths (e.g. "X-Generation-Id").
+	PrimaryHeaders []string
+	// BodyPaths are dot-separated JSON member paths read from 2xx unencoded
+	// JSON responses before response scrubbing when no primary or standard header matched.
+	BodyPaths []string
+	// FallbackHeaders are read before response scrubbing and used only when no
+	// primary header, standard header, or body path yielded a valid ID (e.g. "X-Vercel-Id").
+	FallbackHeaders []string
+}
+
+// Empty reports whether the declaration configures no channel-specific sources.
+func (u UpstreamRequestID) Empty() bool {
+	return len(u.PrimaryHeaders) == 0 && len(u.BodyPaths) == 0 && len(u.FallbackHeaders) == 0
+}
+
 // ExtensionID is a strongly typed code-owned extension binding.
 type ExtensionID string
 
@@ -334,6 +385,7 @@ type Definition struct {
 	SearchTerms         []string
 	Description         string
 	Notices             []Notice
+	Partner             Partner
 	Connection          Connection
 	Params              []Field
 	ParamsNormalizer    ParamsNormalizerID
@@ -341,6 +393,7 @@ type Definition struct {
 	CredentialValidator CredentialValidatorID
 	Provider            ProviderBinding
 	ResponseScrub       ResponseScrub
+	UpstreamRequestID   UpstreamRequestID
 	Routes              []Route
 	Capabilities        CapabilityBindings
 }
@@ -352,6 +405,7 @@ type ParamsNormalizer func(json.RawMessage) (map[string]string, error)
 type CredentialValidator func(map[string]string) error
 
 // RouteResolver applies one declared model-dependent mode policy.
+// 返回空模式表示该模型不支持此路由。
 type RouteResolver func(upstreamModel string, defaultMode execution.RouteMode) execution.RouteMode
 
 // Extensions are implementations owned by the same file as their channel.

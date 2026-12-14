@@ -1948,3 +1948,91 @@ func TestStreamErrorFailureHintDoesNotTreatGenericForbiddenAsInvalidCredential(t
 		})
 	}
 }
+
+func TestExecutionForwarderObservesDecodedModelWithoutReplacingExecutorEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		encoding            contentcoding.Encoding
+		mode                execution.RouteMode
+		executorModel, want string
+	}{
+		{"gzip", contentcoding.Gzip, execution.RouteNative, "", "reported"},
+		{"brotli", contentcoding.Brotli, execution.RouteNative, "", "reported"},
+		{"deflate", contentcoding.Deflate, execution.RouteNative, "", "reported"},
+		{"zstd", contentcoding.Zstd, execution.RouteNative, "", "reported"},
+		{"preserve executor model", contentcoding.Gzip, execution.RouteNative, "original", "original"},
+		{"identity may already be aliased", contentcoding.Identity, execution.RouteNative, "", ""},
+		{"converted body is not upstream evidence", contentcoding.Gzip, execution.RouteConverted, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plain := []byte(`{"model":"reported","choices":[]}`)
+			body := plain
+			if tc.encoding != contentcoding.Identity {
+				body = encodeContentCodingForGatewayTest(t, tc.encoding, plain)
+			}
+			executor := fakeExecutionExecutor{unary: func(context.Context, execution.AttemptSpec) execution.AttemptResult {
+				return execution.AttemptResult{DispatchState: execution.DispatchMaybeSent, ResponseStarted: true, StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {string(tc.encoding)}}, Body: body, Model: tc.executorModel}
+			}}
+			input := executionForwardInput()
+			input.RouteMode = tc.mode
+			result := NewExecutionForwarder(executor).Forward(t.Context(), input)
+			if result.Err != nil || result.StatusCode != 200 {
+				t.Fatalf("error=%v status=%d", result.Err, result.StatusCode)
+			}
+			if result.UpstreamReportedModel != tc.want || result.ResponseModelObserved != (tc.want != "") {
+				t.Fatalf("reported=%q observed=%t want=%q", result.UpstreamReportedModel, result.ResponseModelObserved, tc.want)
+			}
+			if !bytes.Contains(result.Body, []byte(`"model":"public"`)) {
+				t.Fatalf("alias rewrite changed: %s", result.Body)
+			}
+		})
+	}
+}
+
+func TestExecutionForwarderUncommittedStreamPrefersTerminalUpstreamRequestID(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name       string
+		readyID    string
+		terminalID string
+		wantID     string
+	}{
+		{name: "keeps_non_empty_terminal", readyID: "req_ready", terminalID: "gen_terminal", wantID: "gen_terminal"},
+		{name: "backfills_from_ready_when_empty", readyID: "req_ready", terminalID: "", wantID: "req_ready"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			executor := fakeExecutionExecutor{stream: func(
+				_ context.Context,
+				_ execution.AttemptSpec,
+				sink execution.StreamSink,
+			) execution.StreamResult {
+				_ = sink(execution.StreamEvent{
+					Sequence:          1,
+					Kind:              execution.StreamEventReady,
+					StatusCode:        http.StatusTooManyRequests,
+					Header:            http.Header{"Content-Type": {"application/json"}},
+					UpstreamRequestID: test.readyID,
+				})
+				return execution.StreamResult{
+					DispatchState:     execution.DispatchMaybeSent,
+					ResponseStarted:   true,
+					StatusCode:        http.StatusTooManyRequests,
+					Header:            http.Header{"Content-Type": {"application/json"}},
+					UpstreamRequestID: test.terminalID,
+					Error: &execution.ErrorEvidence{
+						Kind:       execution.ErrorKindHTTP,
+						StatusCode: http.StatusTooManyRequests,
+						Summary:    "rate limited",
+						RequestID:  test.terminalID,
+					},
+				}
+			}}
+			recorder := httptest.NewRecorder()
+			result := NewExecutionForwarder(executor).ForwardStream(context.Background(), executionForwardInput(), recorder)
+			if result.Committed || result.UpstreamRequestID != test.wantID {
+				t.Fatalf("UpstreamRequestID = %q, want %q (result=%+v)", result.UpstreamRequestID, test.wantID, result)
+			}
+		})
+	}
+}

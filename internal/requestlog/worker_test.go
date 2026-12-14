@@ -7,7 +7,6 @@ import (
 	"math"
 	"net/http"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,13 +120,7 @@ func TestServiceFlushesAtBatchSizeAndDelayInFIFOOrder(t *testing.T) {
 	service.Emit(testEvent("delay-2"))
 	secondTimer := receiveValue(t, timers.created)
 	// 等两条事件均被 worker 取走，再触发刷盘，避免队列与定时器同时就绪。
-	deadline := time.Now().Add(5 * time.Second)
-	for len(service.queue) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("worker did not consume both delay events")
-		}
-		runtime.Gosched()
-	}
+	waitForQueueEmpty(t, service)
 	secondTimer.Fire()
 	secondRows := receiveValue(t, writes)
 	if len(secondRows) != 2 || secondRows[0].ID != "delay-1" || secondRows[1].ID != "delay-2" {
@@ -204,7 +197,10 @@ func TestServiceDropsInvalidProjectionWithoutDiscardingValidRows(t *testing.T) {
 	invalid.CompletedAt = time.Unix(-1, 0)
 	service.Emit(invalid)
 	service.Emit(testEvent("valid-completion"))
-	receiveValue(t, timers.created).Fire()
+	timer := receiveValue(t, timers.created)
+	// 两条都进入同一批后再触发；否则计时器与第二条同时就绪时，select 可能只写出无效的那条。
+	waitForQueueEmpty(t, service)
+	timer.Fire()
 
 	rows := receiveValue(t, writes)
 	if len(rows) != 1 || rows[0].ID != "valid-completion" {
@@ -1254,4 +1250,16 @@ func waitForPersistedTotal(t *testing.T, service *Service, want uint64) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("PersistedTotal = %d, want at least %d", service.Stats().PersistedTotal, want)
+}
+
+func waitForQueueEmpty(t *testing.T, service *Service) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(service.queue) == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("QueueDepth = %d, want 0", len(service.queue))
 }

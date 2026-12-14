@@ -176,6 +176,8 @@ export interface LogAutoDecision {
 // 回执按美元计算；以下金额是按结算汇率换算到 currency 的展示值。
 export interface LogPricingLine {
   code: string
+  // 仅 advisor 行携带，记录计价所用的 advisor 模型。
+  model_id: string | null
   quantity: string
   rate_nano_per_million: string | null
   multiplier: { numerator: string; denominator: string }
@@ -236,8 +238,22 @@ export interface LogAttempt {
   pricing_receipt: LogReceipt | null
   upstream_pricing_receipt: LogReceipt | null
 }
+export const logRequestBodyStates = [
+  'original',
+  'truncated',
+  'non_json',
+  'too_large',
+  'queue_full',
+] as const
+export interface LogRequestBody {
+  state: (typeof logRequestBodyStates)[number]
+  original_bytes: number
+  // original / truncated 时为已格式化的 JSON 文本，其余状态为 null。
+  body: string | null
+}
 export interface LogDetail extends LogEntry {
   attempts: LogAttempt[]
+  request_body: LogRequestBody | null
 }
 export interface LogPage {
   items: LogEntry[]
@@ -295,6 +311,7 @@ function receipt(value: unknown): LogReceipt | null {
       if (denominator === '0') throw new InvalidResponseError()
       return {
         code: text(line.code),
+        model_id: optionalText(line.model_id),
         quantity: count(line.quantity),
         rate_nano_per_million: optionalCount(line.rate_nano_per_million),
         multiplier: { numerator: count(multiplier.numerator), denominator },
@@ -396,6 +413,19 @@ function upstreamCost(value: unknown): LogCost | null {
   }
 }
 
+function requestBody(value: unknown): LogRequestBody | null {
+  if (value == null) return null
+  const row = record(value)
+  const state = oneOf(row.state, logRequestBodyStates)
+  const recorded = state === 'original' || state === 'truncated'
+  if (recorded !== (row.body !== null)) throw new InvalidResponseError()
+  return {
+    state,
+    original_bytes: integer(row.original_bytes),
+    body: recorded ? text(row.body) : null,
+  }
+}
+
 function autoDecision(value: unknown): LogAutoDecision {
   const row = record(value),
     selection = record(row.selection)
@@ -483,6 +513,7 @@ export async function getLogDetail(
   if (row.request_id !== id) throw new InvalidResponseError()
   return {
     ...row,
+    request_body: requestBody(data.request_body),
     attempts: list(data.attempts).map((value) => {
       const item = record(value)
       return {

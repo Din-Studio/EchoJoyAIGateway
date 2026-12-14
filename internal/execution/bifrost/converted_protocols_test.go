@@ -196,11 +196,15 @@ func TestConvertedResponsesUnaryUsesCanonicalSDKConverters(t *testing.T) {
 			if err := result.Validate(); err != nil {
 				t.Fatalf("result validation: %v; result=%+v", err, result)
 			}
-			// Gemini's bounded-response path in Bifrost v1.7.7 does not expose
-			// provider response headers for small responses.
-			requestIDMissingOnlyForGemini := test.channelID == channel.Gemini && result.UpstreamRequestID == ""
+			// Gemini's bounded-response path in Bifrost does not expose provider
+			// response headers for small responses, so Gemini falls back to
+			// extracting responseId ("resp_1") from the response body.
+			wantRequestID := "converted-request"
+			if test.channelID == channel.Gemini {
+				wantRequestID = "resp_1"
+			}
 			if result.Error != nil || result.StatusCode != http.StatusOK ||
-				(result.UpstreamRequestID != "converted-request" && !requestIDMissingOnlyForGemini) {
+				result.UpstreamRequestID != wantRequestID {
 				t.Fatalf("result = %+v, body=%s", result, result.Body)
 			}
 			if result.UpstreamProtocol != test.upstreamProtocol {

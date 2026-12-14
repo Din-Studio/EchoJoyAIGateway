@@ -6,12 +6,11 @@ import (
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 
-	"gpt-load/internal/channel"
 	"gpt-load/internal/execution"
 )
 
 func (r *Runtime) usesCompatibleChat(spec execution.AttemptSpec) bool {
-	return spec.RouteMode == execution.RouteConverted && r.providerKind(spec) == channel.ProviderOpenAICompatible &&
+	return spec.RouteMode == execution.RouteConverted && openAICompatibleBase(r.providerKind(spec)) &&
 		(spec.Operation == execution.OperationChatCompletion || spec.Operation == execution.OperationResponsesCreate)
 }
 
@@ -29,20 +28,11 @@ func (r *Runtime) compatibleResponsesRequest(ctx *schemas.BifrostContext, reques
 	return converted, nil
 }
 
-// 对齐锁定 SDK core/v1.11.0 的 prepareResponsesRequest 中适用于 Compatible 的准备。
+// 对齐锁定 SDK core/v1.13.1 的 prepareResponsesRequest 中适用于 Compatible 的准备。
 // 该渠道没有 SDK 自动缓存注入或 Anthropic 私有计费头元数据；转换入口恢复后可删除此衔接。
 func prepareCompatibleChatRequest(ctx *schemas.BifrostContext, request *schemas.BifrostResponsesRequest) (*schemas.BifrostChatRequest, *schemas.BifrostError) {
 	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
-	model := schemas.ResolveCanonicalModel(ctx, request.Model)
-	if request.Params != nil && (schemas.IsDeepSeekModel(model) || schemas.IsMoonshotModel(model)) {
-		rewrite := providerUtils.ComposePatternRewriters(providerUtils.NormalizeRegexNULEscape, providerUtils.StripRegexLookaround)
-		if tools, changed := providerUtils.RewriteResponsesToolSchemas(request.Params.Tools, rewrite); changed {
-			copyRequest, params := *request, *request.Params
-			params.Tools = tools
-			copyRequest.Params = &params
-			request = &copyRequest
-		}
-	}
+	// 工具 schema 统一由 SDK 的 Chat 调度入口规范化。
 	// 固定 OpenAI 基类且未安装能力解析器，锁定 SDK 不会展开自定义命名空间。
 	request, err := providerUtils.UnwrapDefaultNamespaceTools(request)
 	if err != nil {

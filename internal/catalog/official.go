@@ -12,16 +12,10 @@ import (
 // https://openrouter.ai/api/v1/model/typesafe/jev-1.13
 // https://openrouter.ai/api/v1/model/~typesafe/jev-latest
 //
-// Volcengine Ark publishes prices in CNY while GPT-Load's pricing contract is
-// fixed to USD. The embedded catalog uses the ECB reference rates from
-// 2026-08-18 (EUR/USD 1.1576 and EUR/CNY 7.8049), or
-// 1 CNY = 0.148317082858 USD, rounded to the nearest nano-USD.
-//
-// Price source: https://docs.volcengine.com/docs/82379/1544106?lang=zh
-// Model source: https://docs.volcengine.com/docs/82379/1330310?lang=zh
-// FX sources:
-// https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A?startPeriod=2026-08-18&endPeriod=2026-08-18&format=csvdata
-// https://data-api.ecb.europa.eu/service/data/EXR/D.CNY.EUR.SP00.A?startPeriod=2026-08-18&endPeriod=2026-08-18&format=csvdata
+// Volcengine Ark entries in official.json are synced from
+// https://models.dev/api.json via `go run ./tools/officialcatalog -provider volcengine`.
+// Volcengine Ark publishes list prices in CNY while Models.dev and GPT-Load
+// store prices in USD.
 // DeepSeek V4 Flash GA uses the announced prices effective 2026-08-21 so the
 // bundled catalog does not become stale immediately after this release.
 

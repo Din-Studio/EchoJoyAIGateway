@@ -24,6 +24,7 @@ import (
 	"gpt-load/internal/execution"
 	"gpt-load/internal/execution/geminiembedding"
 	"gpt-load/internal/execution/geminiimage"
+	"gpt-load/internal/execution/responsemodel"
 	"gpt-load/internal/protocol"
 	"gpt-load/internal/reasoning"
 )
@@ -70,13 +71,16 @@ type streamSDKResult struct {
 
 // Execute executes one non-streaming attempt.
 func (r *Runtime) Execute(parent context.Context, spec execution.AttemptSpec) (result execution.AttemptResult) {
-	spec = withUserAgent(spec)
+	spec = withUserAgent(spec, r.userAgentFallback)
 	defer func() {
 		normalizeImagesAttemptResult(spec, &result)
 		normalizeEmbeddingsAttemptResult(spec, &result)
 		normalizeRerankAttemptResult(spec, &result)
 		normalizeDecisionsAttemptResult(spec, &result)
-		if r.providerKind(spec) == channel.ProviderMultiProtocolGateway || spec.ClientProtocol == protocol.GeminiEmbeddings {
+		// 百炼只有原生凭据测试返回所选协议的格式；转换路由返回的是 Chat 响应。
+		if providerKind := r.providerKind(spec); providerKind == channel.ProviderMultiProtocolGateway ||
+			providerKind == channel.ProviderAlibaba && spec.RouteMode == execution.RouteNative ||
+			spec.ClientProtocol == protocol.GeminiEmbeddings {
 			normalizeGatewayProtocolProbeResult(spec, &result)
 		}
 	}()
@@ -124,6 +128,11 @@ func (r *Runtime) Execute(parent context.Context, spec execution.AttemptSpec) (r
 	defer callCancel()
 
 	bifrostContext := r.newSDKContext(callContext, spec, prepared.directKey)
+	cancellationUsage := captureCancellationUsage(bifrostContext, false)
+	defer func() {
+		callCancel()
+		result.Usage = retainedCancellationUsage(result.Error, result.Usage, cancellationUsage)
+	}()
 	enableConvertedWireCapture(bifrostContext, prepared)
 	setTypedRequestURL(bifrostContext, prepared.typedURL)
 	outcomeChannel := make(chan unarySDKResult, 1)
@@ -142,39 +151,44 @@ func (r *Runtime) Execute(parent context.Context, spec execution.AttemptSpec) (r
 		return unaryContextFailure(requestContext, false)
 	}
 
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
 		captureAppliedReasoning(&outcome.err.ExtraFields.RawRequest, &appliedReasoning)
 		if prepared.mode == channel.RouteConverted {
-			return convertedUnaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+			return convertedUnaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 		}
-		return unaryErrorResult(outcome.err, bifrostContext, prepared.secrets)
+		return unaryErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets)
 	}
 	if outcome.response != nil {
 		captureAppliedReasoning(&outcome.response.ExtraFields.RawRequest, &appliedReasoning)
 	}
-	if failure := largeUnaryResponseFailure(bifrostContext); failure != nil {
+	if failure := largeUnaryResponseFailureForMeta(meta, bifrostContext); failure != nil {
 		return *failure
 	}
 	if outcome.response == nil {
 		return attemptedUnaryFailure(execution.ErrorKindInternal, "execution runtime returned no response")
 	}
+	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
+	requestID := meta.ObserveHeaders(headers)
+	if prepared.upstreamProtocol == protocol.Gemini && outcome.response.ID != "" {
+		requestID = meta.ObserveBodyPath("responseId", outcome.response.ID)
+	}
 	body, usageEvidence, err := encodeChatResponse(outcome.response)
 	if err != nil {
-		return startedUnaryFailure(
+		return startedUnaryFailureWithRequestID(
 			http.StatusOK,
-			responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false),
+			headers,
+			requestID,
 			execution.ErrorKindInternal,
 			"encode upstream response",
 		)
 	}
-	headers := responseHeaders(outcome.response.ExtraFields.ProviderResponseHeaders, bifrostContext, false)
 	if needsClientModelAlias(spec) {
 		body, err = rewriteClientResponseModel(spec.ClientProtocol, body, spec.ClientModel)
 		if err != nil {
-			return startedUnaryFailure(http.StatusOK, headers, execution.ErrorKindInternal, "rewrite converted response model")
+			return startedUnaryFailureWithRequestID(http.StatusOK, headers, requestID, execution.ErrorKindInternal, "rewrite converted response model")
 		}
 	}
-	requestID := upstreamRequestID(headers)
 	return execution.AttemptResult{
 		DispatchState:     execution.DispatchMaybeSent,
 		ResponseStarted:   true,
@@ -193,7 +207,7 @@ func (r *Runtime) ExecuteStream(
 	spec execution.AttemptSpec,
 	sink execution.StreamSink,
 ) (result execution.StreamResult) {
-	spec = withUserAgent(spec)
+	spec = withUserAgent(spec, r.userAgentFallback)
 	defer func() {
 		normalizeImagesStreamResult(spec, &result)
 	}()
@@ -240,6 +254,12 @@ func (r *Runtime) ExecuteStream(
 	defer preResponse.stop()
 
 	bifrostContext := r.newStreamingSDKContext(callContext, spec, prepared.directKey)
+	cancellationUsage := captureCancellationUsage(bifrostContext, true)
+	defer func() {
+		callCancel()
+		result.Usage = retainedCancellationUsage(result.Error, result.Usage, cancellationUsage)
+	}()
+	captureStreamErrorStatus(bifrostContext, prepared.upstreamProtocol)
 	enableConvertedWireCapture(bifrostContext, prepared)
 	setTypedRequestURL(bifrostContext, prepared.typedURL)
 	outcomeChannel := make(chan streamSDKResult, 1)
@@ -258,13 +278,14 @@ func (r *Runtime) ExecuteStream(
 		return streamContextFailure(requestContext, preResponse.expired(), false, nil, "", "", nil)
 	}
 	preResponse.stop()
+	meta := r.newResponseMeta(spec, prepared.secrets)
 	if outcome.err != nil {
 		captureAppliedReasoning(&outcome.err.ExtraFields.RawRequest, &appliedReasoning)
 		var result execution.StreamResult
 		if prepared.mode == channel.RouteConverted {
-			result = convertedStreamErrorResult(outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
+			result = convertedStreamErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
 		} else {
-			result = streamErrorResult(outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
+			result = streamErrorResultForMeta(meta, outcome.err, bifrostContext, prepared.secrets, false, 0, nil, "", nil)
 		}
 		markPromotedStreamRejectionReplaySafe(&result)
 		return result
@@ -274,7 +295,7 @@ func (r *Runtime) ExecuteStream(
 	}
 
 	headers := responseHeaders(nil, bifrostContext, true)
-	requestID := upstreamRequestID(headers)
+	requestID := meta.ObserveHeaders(headers)
 	ready := execution.StreamEvent{
 		Sequence:          1,
 		Kind:              execution.StreamEventReady,
@@ -288,7 +309,7 @@ func (r *Runtime) ExecuteStream(
 	}
 
 	sequence := uint64(1)
-	model := ""
+	modelObserver := responsemodel.New(prepared.upstreamProtocol, spec.UpstreamModel)
 	var usageEvidence *execution.UsageEvidence
 	idleTimer := newIdleTimer(spec.Timeouts.StreamIdle)
 	defer idleTimer.stop()
@@ -297,19 +318,19 @@ func (r *Runtime) ExecuteStream(
 		select {
 		case <-requestContext.Done():
 			callCancel()
-			return streamContextFailure(requestContext, false, true, headers, requestID, model, usageEvidence)
+			return streamContextFailure(requestContext, false, true, headers, requestID, modelObserver.Model, usageEvidence)
 		case <-idleTimer.channel():
 			callCancel()
-			return streamContextFailure(requestContext, true, true, headers, requestID, model, usageEvidence)
+			return streamContextFailure(requestContext, true, true, headers, requestID, modelObserver.Model, usageEvidence)
 		case chunk, open := <-outcome.stream:
 			idleTimer.pause()
 			if requestContext.Err() != nil {
 				callCancel()
-				return streamContextFailure(requestContext, false, true, headers, requestID, model, usageEvidence)
+				return streamContextFailure(requestContext, false, true, headers, requestID, modelObserver.Model, usageEvidence)
 			}
 			if !open {
 				if !sdkStreamEndedNormally(bifrostContext) {
-					return terminatedStreamFailure(headers, requestID, model, usageEvidence)
+					return terminatedStreamFailure(headers, requestID, modelObserver.Model, usageEvidence)
 				}
 				sequence++
 				if err := sink(execution.StreamEvent{
@@ -318,47 +339,50 @@ func (r *Runtime) ExecuteStream(
 					Data:     []byte("data: [DONE]\n\n"),
 				}); err != nil {
 					callCancel()
-					return streamSinkFailure(headers, requestID, model, usageEvidence)
+					return streamSinkFailure(headers, requestID, modelObserver.Model, usageEvidence)
 				}
 				return execution.StreamResult{
 					DispatchState:     execution.DispatchMaybeSent,
 					ResponseStarted:   true,
 					StatusCode:        http.StatusOK,
 					Header:            headers,
-					Model:             model,
+					Model:             modelObserver.Model,
 					UpstreamRequestID: requestID,
 					Usage:             usageEvidence,
 				}
 			}
 			if chunk == nil {
 				callCancel()
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 			if chunk.BifrostError != nil {
 				captureAppliedReasoning(&chunk.BifrostError.ExtraFields.RawRequest, &appliedReasoning)
 				callCancel()
-				return streamErrorResult(chunk.BifrostError, bifrostContext, prepared.secrets, true, http.StatusOK, headers, model, usageEvidence)
+				return streamErrorResultForMeta(meta, chunk.BifrostError, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 			if chunk.BifrostChatResponse == nil {
 				callCancel()
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 
 			response := chunk.BifrostChatResponse
 			captureAppliedReasoning(&response.ExtraFields.RawRequest, &appliedReasoning)
+			if prepared.upstreamProtocol == protocol.Gemini && response.ID != "" {
+				requestID = meta.ObserveStreamBodyPath("responseId", response.ID)
+			}
 			if response.Model != "" {
-				model = response.Model
+				modelObserver.ObserveModel(response.Model)
 			}
 			payload, chunkUsage, err := encodeChatResponse(response)
 			if err != nil {
 				callCancel()
-				return streamErrorResult(nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, model, usageEvidence)
+				return streamErrorResultForMeta(meta, nil, bifrostContext, prepared.secrets, true, http.StatusOK, headers, modelObserver.Model, usageEvidence)
 			}
 			if needsClientModelAlias(spec) {
 				payload, err = rewriteClientResponseModel(spec.ClientProtocol, payload, spec.ClientModel)
 				if err != nil {
 					callCancel()
-					return streamAliasFailure(http.StatusOK, headers, requestID, model, usageEvidence)
+					return streamAliasFailure(http.StatusOK, headers, requestID, modelObserver.Model, usageEvidence)
 				}
 			}
 			sequence++
@@ -368,7 +392,7 @@ func (r *Runtime) ExecuteStream(
 				Data:     frameSSE(payload),
 			}); err != nil {
 				callCancel()
-				return streamSinkFailure(headers, requestID, model, usageEvidence)
+				return streamSinkFailure(headers, requestID, modelObserver.Model, usageEvidence)
 			}
 			if chunkUsage != nil {
 				usageEvidence = cloneUsage(chunkUsage)
@@ -379,7 +403,7 @@ func (r *Runtime) ExecuteStream(
 					Usage:    cloneUsage(chunkUsage),
 				}); err != nil {
 					callCancel()
-					return streamSinkFailure(headers, requestID, model, usageEvidence)
+					return streamSinkFailure(headers, requestID, modelObserver.Model, usageEvidence)
 				}
 			}
 			idleTimer.resume()
@@ -499,7 +523,8 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 		}
 	}
 	convertedImages := mode == channel.RouteConverted && spec.ClientProtocol == protocol.OpenAIImages && providerKind == channel.ProviderGemini
-	convertedEmbeddings := mode == channel.RouteConverted && spec.ClientProtocol == protocol.OpenAIEmbeddings && providerKind == channel.ProviderGemini
+	convertedEmbeddings := mode == channel.RouteConverted && spec.ClientProtocol == protocol.OpenAIEmbeddings &&
+		(providerKind == channel.ProviderGemini || providerKind == channel.ProviderGoogleVertex)
 	nativeGeminiFamily := spec.ClientProtocol == protocol.Gemini || spec.ClientProtocol == protocol.GeminiEmbeddings
 	if convertedImages || convertedEmbeddings || mode == channel.RouteNative && nativeGeminiFamily &&
 		(providerKind == channel.ProviderGemini || providerKind == channel.ProviderGoogleVertex ||
@@ -546,7 +571,16 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 				directKey: directKey, secrets: secrets,
 			}, nil
 		}
-		if spec.ClientProtocol == protocol.GeminiEmbeddings && providerKind == channel.ProviderGemini {
+		if spec.ClientProtocol == protocol.GeminiEmbeddings &&
+			(providerKind == channel.ProviderGemini || providerKind == channel.ProviderGoogleVertex) {
+			path := "/models/" + url.PathEscape(spec.UpstreamModel) + ":embedContent"
+			if providerKind == channel.ProviderGoogleVertex {
+				path, err = vertexNativeGeminiPath(spec.UpstreamModel, "embedContent")
+				if err != nil {
+					failure := notSentUnaryFailure(execution.ErrorKindInvalidRequest, "invalid Vertex Embeddings probe target")
+					return preparedAttempt{}, &failure
+				}
+			}
 			return preparedAttempt{
 				provider:         provider,
 				mode:             mode,
@@ -555,7 +589,7 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 					Provider:    provider,
 					Model:       spec.UpstreamModel,
 					Method:      http.MethodPost,
-					Path:        "/models/" + url.PathEscape(spec.UpstreamModel) + ":embedContent",
+					Path:        path,
 					Body:        []byte(geminiEmbeddingsProbeBody),
 					SafeHeaders: map[string]string{"Content-Type": "application/json"},
 				},
@@ -589,6 +623,9 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 		}
 		if providerKind == channel.ProviderMultiProtocolGateway && spec.ClientProtocol != protocol.OpenAICompletions {
 			return prepareGatewayProtocolProbe(spec, resolved, provider, directKey, secrets)
+		}
+		if providerKind == channel.ProviderAlibaba && mode == channel.RouteNative && spec.ClientProtocol != protocol.OpenAICompletions {
+			return prepareAlibabaProtocolProbe(spec, provider, directKey, secrets, r.fixedConfig.targetBaseURL)
 		}
 		request := newProbeRequest(provider, providerKind, spec.UpstreamModel)
 		if providerKind == channel.ProviderMultiProtocolGateway {
@@ -670,9 +707,12 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 		}
 	}
 	if convertedImages || convertedEmbeddings || mode == channel.RouteNative && (nativeMessagePassthrough || providerSupportsPassthrough(providerKind)) {
-		body, sanitizedHeaders, err := sanitizeNativePassthroughRequest(spec, stream)
+		body, sanitizedHeaders := spec.Body, spec.Header
+		if !convertedEmbeddings {
+			body, sanitizedHeaders, err = sanitizeNativePassthroughRequest(spec, stream)
+		}
 		if err == nil && mode == channel.RouteNative && providerKind == channel.ProviderDeepSeek {
-			body, err = normalizeDeepSeekNativeRequest(body, spec.ClientProtocol)
+			body, err = normalizeDeepSeekNativeRequest(body, spec.ClientProtocol, spec.RemovedParameterPaths)
 		}
 		if err != nil {
 			failure := notSentUnaryFailure(execution.ErrorKindInvalidRequest, "invalid native request body")
@@ -700,7 +740,11 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 			passthroughPath = "/models/" + url.PathEscape(spec.UpstreamModel) + ":generateContent"
 		} else if convertedEmbeddings {
 			var conversion geminiembedding.Conversion
-			body, conversion, err = geminiembedding.ConvertRequest(body, spec.UpstreamModel)
+			bodyModel := "models/" + spec.UpstreamModel
+			if providerKind == channel.ProviderGoogleVertex {
+				bodyModel = ""
+			}
+			body, conversion, err = geminiembedding.ConvertRequest(body, spec.UpstreamModel, bodyModel)
 			if err != nil {
 				var classified interface{ ConversionCode() string }
 				if errors.As(err, &classified) {
@@ -712,6 +756,9 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 				return preparedAttempt{}, &failure
 			}
 			passthroughPath = "/models/" + url.PathEscape(spec.UpstreamModel) + ":batchEmbedContents"
+			if providerKind == channel.ProviderGoogleVertex {
+				passthroughPath, err = vertexNativeGeminiPath(spec.UpstreamModel, "batchEmbedContents")
+			}
 			embeddingConversion = &conversion
 		} else {
 			passthroughPath, err = nativePassthroughPath(spec, providerKind)
@@ -720,12 +767,15 @@ func (r *Runtime) prepare(spec execution.AttemptSpec, stream bool) (preparedAtte
 			failure := notSentUnaryFailure(execution.ErrorKindInvalidRequest, "invalid native request path")
 			return preparedAttempt{}, &failure
 		}
+		if providerKind == channel.ProviderGoogleVertex && (convertedEmbeddings || spec.ClientProtocol == protocol.GeminiEmbeddings) {
+			body = escapeVertexEmbeddingResources(body)
+		}
 		passthroughHeaders := safePassthroughHeaders(sanitizedHeaders)
 		passthroughUpstreamURL := ""
 		if nativeMessagePassthrough && spec.ClientProtocol != protocol.Anthropic {
 			passthroughUpstreamURL = r.fixedConfig.targetBaseURL
 		}
-		if providerKind == channel.ProviderOpenAICompatible &&
+		if openAICompatibleBase(providerKind) &&
 			(spec.ClientProtocol == protocol.OpenAICompletions || spec.ClientProtocol == protocol.OpenAIResponses) {
 			passthroughUpstreamURL = r.fixedConfig.targetBaseURL
 			passthroughPath = strings.TrimPrefix(passthroughPath, "/v1")
@@ -948,7 +998,7 @@ func newProbeRequest(
 ) *schemas.BifrostChatRequest {
 	content := "ping"
 	params := &schemas.ChatParameters{MaxCompletionTokens: schemas.Ptr(1)}
-	if providerKind == channel.ProviderOpenAICompatible {
+	if openAICompatibleBase(providerKind) {
 		params.MaxCompletionTokens = nil
 		params.ExtraParams = map[string]any{"max_tokens": 1}
 	}
@@ -971,7 +1021,7 @@ func providerSupportsPassthrough(providerKind channel.ProviderKind) bool {
 		return true
 	case channel.ProviderMultiProtocolGateway:
 		return true
-	case channel.ProviderOpenAICompatible:
+	case channel.ProviderOpenAICompatible, channel.ProviderAlibaba:
 		return true
 	default:
 		return false
@@ -1001,6 +1051,9 @@ func providerKindNativeForClient(providerKind channel.ProviderKind, clientProtoc
 		return clientProtocol == protocol.Decisions
 	case channel.ProviderDeepSeek, channel.ProviderGroq, channel.ProviderXAI:
 		return clientProtocol == protocol.OpenAICompletions || clientProtocol == protocol.OpenAIResponses
+	case channel.ProviderAlibaba:
+		return clientProtocol == protocol.OpenAICompletions || clientProtocol == protocol.OpenAIResponses ||
+			clientProtocol == protocol.Anthropic
 	default:
 		return false
 	}
@@ -1041,6 +1094,8 @@ func supportedRequestShape(spec execution.AttemptSpec, stream bool) bool {
 			spec.Method == http.MethodPost && spec.Path == openAIChatPath
 	case protocol.OpenAIResponses:
 		switch spec.Operation {
+		case execution.OperationWebSearch:
+			return !stream && spec.RouteMode == execution.RouteNative && spec.Method == http.MethodPost && spec.Path == "/v1/alpha/search"
 		case execution.OperationResponsesCreate:
 			return spec.Method == http.MethodPost && spec.Path == "/v1/responses"
 		case execution.OperationResponsesRetrieve:
@@ -1167,7 +1222,7 @@ func validGeminiGeneratePath(path, action string) bool {
 
 func nativePassthroughPath(spec execution.AttemptSpec, providerKind channel.ProviderKind) (string, error) {
 	switch providerKind {
-	case channel.ProviderOpenAI, channel.ProviderOpenAICompatible:
+	case channel.ProviderOpenAI, channel.ProviderOpenAICompatible, channel.ProviderAlibaba:
 		return spec.Path, nil
 	case channel.ProviderMultiProtocolGateway:
 		if spec.ClientProtocol != protocol.Gemini && spec.ClientProtocol != protocol.GeminiEmbeddings {
@@ -1220,8 +1275,14 @@ func nativePassthroughPath(spec execution.AttemptSpec, providerKind channel.Prov
 }
 
 func vertexNativeGeminiPath(model, action string) (string, error) {
-	model, ok := channel.NormalizeVertexGeminiModel(model)
-	if !ok || (action != "generateContent" && action != "streamGenerateContent") {
+	var ok bool
+	switch action {
+	case "generateContent", "streamGenerateContent":
+		model, ok = channel.NormalizeVertexGeminiModel(model)
+	case "embedContent", "batchEmbedContents":
+		model, ok = channel.NormalizeVertexEmbeddingsModel(model)
+	}
+	if !ok {
 		return "", fmt.Errorf("invalid Vertex Gemini target")
 	}
 	if allDigitsASCII(model) {
@@ -1280,7 +1341,7 @@ func directKeyForAttempt(
 	switch providerKind {
 	case channel.ProviderOpenAI, channel.ProviderAnthropic, channel.ProviderGemini, channel.ProviderMultiProtocolGateway,
 		channel.ProviderDeepSeek, channel.ProviderOpenRouter, channel.ProviderGroq, channel.ProviderXAI,
-		channel.ProviderOpenAICompatible, channel.ProviderJev, channel.ProviderCline:
+		channel.ProviderOpenAICompatible, channel.ProviderJev, channel.ProviderCline, channel.ProviderAlibaba:
 		if apiKey == "" {
 			return schemas.Key{}, nil, fmt.Errorf("api_key is required")
 		}
@@ -1467,7 +1528,7 @@ func (r *Runtime) newSDKContext(parent context.Context, spec execution.AttemptSp
 		bifrostContext.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	}
 	if spec.Operation == execution.OperationProbe &&
-		r.providerKind(spec) == channel.ProviderOpenAICompatible {
+		openAICompatibleBase(r.providerKind(spec)) {
 		bifrostContext.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
 	}
 	if spec.Timeouts.StreamIdle > 0 {
@@ -1492,7 +1553,11 @@ func (r *Runtime) newStreamingSDKContext(parent context.Context, spec execution.
 	// 保留 SDK 原始读取器及其终止标记，只旁路观察转换前的字节。
 	bifrostContext.SetValue(schemas.BifrostContextKeySSEReaderFactory, &providerUtils.SSEReaderFactory{
 		NewDataReader: func(reader io.Reader) providerUtils.SSEDataReader {
-			return providerUtils.GetSSEDataReader(nil, execution.ObserveFirstResponseReader(parent, reader))
+			dataReader := providerUtils.GetSSEDataReader(nil, execution.ObserveFirstResponseReader(parent, reader))
+			if _, capture := bifrostContext.Value(streamErrorStatusKey{}).(int); capture {
+				return &streamErrorDataReader{SSEDataReader: dataReader, ctx: bifrostContext}
+			}
+			return dataReader
 		},
 		NewEventReader: func(reader io.Reader) providerUtils.SSEEventReader {
 			return providerUtils.GetSSEEventReader(nil, execution.ObserveFirstResponseReader(parent, reader))
@@ -1517,6 +1582,10 @@ func streamingSDKIdleGuard(configured time.Duration) time.Duration {
 }
 
 func largeUnaryResponseFailure(bifrostContext *schemas.BifrostContext) *execution.AttemptResult {
+	return largeUnaryResponseFailureForMeta(nil, bifrostContext)
+}
+
+func largeUnaryResponseFailureForMeta(meta *responseMeta, bifrostContext *schemas.BifrostContext) *execution.AttemptResult {
 	if bifrostContext == nil {
 		return nil
 	}
@@ -1528,9 +1597,14 @@ func largeUnaryResponseFailure(bifrostContext *schemas.BifrostContext) *executio
 		_ = reader.Close()
 	}
 	headers := responseHeaders(nil, bifrostContext, false)
-	result := startedUnaryFailure(
+	requestID := upstreamRequestID(headers)
+	if meta != nil {
+		requestID = meta.ObserveHeaders(headers)
+	}
+	result := startedUnaryFailureWithRequestID(
 		http.StatusOK,
 		headers,
+		requestID,
 		execution.ErrorKindInternal,
 		"upstream response exceeds size limit",
 	)

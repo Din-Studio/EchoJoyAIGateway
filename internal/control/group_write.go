@@ -28,6 +28,13 @@ type GroupModel struct {
 	AliasEnabled bool   `json:"-"`
 }
 
+func (model GroupModel) clientModelName() string {
+	if alias := strings.TrimSpace(model.Alias); alias != "" {
+		return alias
+	}
+	return strings.TrimSpace(model.ID)
+}
+
 func (model *GroupModel) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		ID           string `json:"id"`

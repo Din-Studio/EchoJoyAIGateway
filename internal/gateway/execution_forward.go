@@ -13,7 +13,9 @@ import (
 
 	"gpt-load/internal/dialect"
 	"gpt-load/internal/execution"
+	"gpt-load/internal/execution/responsemodel"
 	"gpt-load/internal/health"
+	"gpt-load/internal/platform/contentcoding"
 	platformheader "gpt-load/internal/platform/httpheader"
 	"gpt-load/internal/platform/redact"
 	"gpt-load/internal/protocol"
@@ -53,6 +55,14 @@ type rpmObservedWebsocketSession struct {
 func (session *rpmObservedWebsocketSession) ExecuteTurn(ctx context.Context, payload []byte, emit func(context.Context, []byte) error) execution.WebsocketResult {
 	session.recorder.RecordCredential(ctx, session.credentialID)
 	return session.WebsocketSession.ExecuteTurn(ctx, payload, emit)
+}
+
+func (session *rpmObservedWebsocketSession) Interrupt(ctx context.Context, payload []byte) error {
+	sender, ok := session.WebsocketSession.(execution.WebsocketInterrupter)
+	if !ok {
+		return execution.ErrWebsocketInterruptUnsupported
+	}
+	return sender.Interrupt(ctx, payload)
 }
 
 func NewExecutionForwarder(executor execution.Executor) *ExecutionForwarder {
@@ -111,6 +121,15 @@ func (forwarder *ExecutionForwarder) Forward(
 			input.Dialect,
 			result.ClassificationBody,
 		)
+	}
+	if input.ObserveUsage && input.ClientProtocol == protocol.Anthropic && input.RouteMode == execution.RouteNative &&
+		result.HasResponse() && result.StatusCode >= http.StatusOK &&
+		result.StatusCode < http.StatusMultipleChoices && forwarder.usageCapture != nil {
+		// 与原生流一致，以响应体用量为准：SDK 只给汇总数字，会丢失 advisor 等按轮次计费的明细。
+		captured := forwarder.usageCapture.extractNonStreamingPlain(input.Dialect, result.ClassificationBody)
+		if captured.State != usage.StateMissing {
+			result.Usage = captured
+		}
 	}
 	if embeddingsProtocol(input.ClientProtocol) && result.Err == nil &&
 		result.StatusCode >= http.StatusOK && result.StatusCode < http.StatusMultipleChoices {
@@ -495,7 +514,7 @@ func (forwarder *ExecutionForwarder) ForwardStream(
 			}
 		}
 	}
-	emptyResponse := !committed && downstreamErr == nil && terminal.Error == nil &&
+	emptyResponse := !committed && downstreamErr == nil && terminal.Error == nil && !terminal.Incomplete &&
 		ready != nil && ready.StatusCode >= http.StatusOK && ready.StatusCode < http.StatusMultipleChoices &&
 		preread.active() && streamEvents.endedWithoutContent()
 	if !emptyResponse {
@@ -533,7 +552,9 @@ func (forwarder *ExecutionForwarder) ForwardStream(
 		result.StatusCode = ready.StatusCode
 		result.Header = ready.Header.Clone()
 		result.ResponseStarted = true
-		result.UpstreamRequestID = ready.UpstreamRequestID
+		if result.UpstreamRequestID == "" {
+			result.UpstreamRequestID = ready.UpstreamRequestID
+		}
 	}
 	if emptyResponse {
 		// 上游自然结束却没有任何产出。保留已压住的原始字节，
@@ -816,6 +837,14 @@ func (forwarder *ExecutionForwarder) prepareBufferedResult(
 		if err != nil {
 			return executionRepresentationFailure(result, err)
 		}
+		// 仅补回原生压缩正文的观测；普通正文可能已在执行层改写为客户端别名。
+		if !result.ResponseModelObserved && input.RouteMode == execution.RouteNative &&
+			responsemodel.IsConversation(input.ClientProtocol, input.Operation) {
+			encoding, err := contentcoding.ParseContentEncoding(headerFieldValues(result.Header, "Content-Encoding"))
+			if err == nil && encoding != contentcoding.Identity {
+				applyResponseModelObservation(&result, prepared.modelObservation)
+			}
+		}
 		result.Header = prepared.headers
 		result.Body = prepared.downstream
 		result.ClassificationBody = prepared.inspectable
@@ -976,6 +1005,7 @@ func newExecutionAttemptSpec(input ForwardInput) (execution.AttemptSpec, error) 
 		Header:                   headers,
 		ConfiguredHeaders:        input.Group.HeaderRules.ConfiguredNames(),
 		ConfiguredParameters:     input.ConfiguredParameters,
+		RemovedParameterPaths:    input.RemovedParameterPaths,
 		Body:                     input.Request.Body,
 		IncludeUsage:             input.ObserveUsage,
 		ForceCredentialRefresh:   input.ForceCredentialRefresh,
@@ -1191,7 +1221,11 @@ func executionStreamObservation(
 		return observeStreamTermination(ctx, downstreamErr, streamEvents)
 	}
 	if terminal.Error == nil {
-		return streamEvents.endObservation()
+		observation := streamEvents.endObservation()
+		if terminal.Incomplete && observation.EndReason == StreamEndCleanEOF {
+			return streamTerminalObservation(StreamEndProviderIncomplete)
+		}
+		return observation
 	}
 	switch terminal.Error.Kind {
 	case execution.ErrorKindCanceled:

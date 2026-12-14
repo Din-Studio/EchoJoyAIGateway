@@ -84,7 +84,11 @@ func normalizeRerankAttemptResult(spec execution.AttemptSpec, result *execution.
 	}
 	if err != nil || json.Unmarshal(body, &response) != nil || len(response.Results) != 1 ||
 		response.Results[0].Index == nil || *response.Results[0].Index != 0 || response.Results[0].Score == nil {
-		*result = startedUnaryFailure(result.StatusCode, result.Header, execution.ErrorKindInternal, "upstream returned an invalid rerank probe response")
+		requestID := result.UpstreamRequestID
+		if requestID == "" {
+			requestID = upstreamRequestID(result.Header)
+		}
+		*result = startedUnaryFailureWithRequestID(result.StatusCode, result.Header, requestID, execution.ErrorKindInternal, "upstream returned an invalid rerank probe response")
 		result.UpstreamProtocol = protocol.Rerank
 	}
 }
