@@ -57,7 +57,7 @@ func TestConvertRequestBuildsBatchEmbedContents(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			body, conversion, err := ConvertRequest([]byte(test.payload), "gemini-embedding-001")
+			body, conversion, err := ConvertRequest([]byte(test.payload), "gemini-embedding-001", "models/gemini-embedding-001")
 			if err != nil {
 				t.Fatalf("ConvertRequest() error = %v", err)
 			}
@@ -88,7 +88,7 @@ func TestConvertRequestRejectsUnsupportedInput(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			_, _, err := ConvertRequest([]byte(test.payload), "gemini-embedding-001")
+			_, _, err := ConvertRequest([]byte(test.payload), "gemini-embedding-001", "models/gemini-embedding-001")
 			if err == nil {
 				t.Fatal("ConvertRequest() error = nil")
 			}

@@ -63,11 +63,27 @@
 <img src="./screenshot/architecture-overview.svg" alt="GPT-Load 统一接入与上游分流架构图" width="860">
 
 - **统一入口，保留原生协议** — 官方 API、云平台、模型服务和兼容中转统一管理；客户端继续使用 OpenAI、Anthropic 或 Gemini 原生接口，无需改造代码。
-- **统一管理 API Key 与订阅账号** — Codex、Claude、Antigravity、Grok 等订阅渠道与 API Key 渠道共享凭据管理、调度和健康体系。
+- **统一管理 API Key 与订阅账号** — Codex、Claude、Antigravity、Grok、Muse Code、Devin 等订阅渠道与 API Key 渠道共享凭据管理、调度和健康体系。
 - **内置调度与故障隔离** — 多凭据调度、可配置权重、重试、冷却、黑名单与会话亲和，降低单个凭据过载或失效的影响。
 
 分组优先级是有符号 32 位整数，默认 0，数值越大越优先。先选最高可用档，再在同档应用路由策略、软亲和和权重。可重试的执行失败直接降至下一可用档，不先耗尽同档凭据；最低档继续尝试剩余候选，各档共用转发次数预算。准备失败不触发降档，认证刷新优先重放原凭据，绑定会话保持原约束。优先级修改通过集群配置传播；调度进度仍由各副本独立维护。
 - **可观测、易部署、数据自持** — 提供健康、路由、日志、用量与成本估算；内嵌管理界面，基于 PostgreSQL 与 Redis 运行，凭据加密存储。
+
+### 请求内容记录
+
+管理员可为访问密钥开启请求内容记录，在日志详情查看和复制原始请求正文。内容可能包含对话、工具调用、图片和秘密；超长内容会截断，并随请求日志保留期清理。脱敏导出始终排除请求正文。持有该密钥的用户登录后会看到常驻通知，也可查看自己的记录；仅调用 API 的用户必须另行告知。
+
+访问密钥页可一键开启或关闭全部现存密钥的记录，包括停用、过期和筛选分页外的密钥。开启前必须确认隐私风险。此操作不改变新建默认值。全局设置 `default_access_key_record_request_body` 为 boolean，默认 `false`，开启默认值也需隐私确认。新建和复制使用系统默认值，不继承源密钥；界面成功读取默认值后才开放创建，之后保留草稿和用户选择，并显式发送记录开关。
+
+创建 API 可省略 `record_request_body`，服务端在事务内读取默认值；显式值优先，幂等重放保持首次结果。管理员批量接口为 `PUT /api/access-keys/record-request-body`，请求为 `{"record_request_body":true}` 或 `false`，响应数据为 `{"updated_count":N}`。默认设置只影响之后创建的密钥。关闭记录不会删除已有正文。
+
+### 自定义上游错误规则
+
+全局或分组可以配置 `error_rules`。规则按顺序匹配，首条命中生效。同时填写状态码和关键词时，两类条件必须同时满足。关键词分别匹配错误 code、type 或 summary，不区分大小写。分组列表整体替换全局列表；空列表关闭该分组的自定义规则，但保留内置判定。
+
+动作包括请求重试、冷却凭据或模型、累计失败至黑名单阈值、本请求跳过分组。既有安全重放限制和响应提交边界保持不变。普通成功响应不重新分类。凭据健康通过 Redis 共享；规则配置沿用 PostgreSQL 配置版本传播。每份列表最多 100 条，序列化 JSON 最多 65,535 字节。
+
+保存新规则前必须升级全部副本。旧版本拒绝未知分组设置；保存后不得只回退镜像。
 
 ## 快速开始
 
@@ -121,6 +137,17 @@ Codex、Claude、Antigravity 的 OAuth 客户端使用固定回调端口。Compo
 
 </details>
 
+## 上游成本价批量设置与关联
+
+管理员可以在「模型」页一次设置 1–100 个渠道模型价格。来源列表（`GET /api/model-prices/sources`）和批量写入（`POST /api/model-prices/batch`）仅限管理员。
+
+- **复制设置**（`mode=copy`）完整替换手动价：四个基础价格槽、上下文阶梯和模式价全部替换，并解除原关联。API 与界面使用当前系统币种，数据库仍保存 USD。全部清空必须显式确认。
+- **关联价格**（`mode=link`、`reference.price_id`）跟随已有价格且仍被分组使用的模型。来源自身也可以是关联价。每个目标保留直接来源（`source_price_id`），基础价、阶梯价和模式价在同一控制事务中沿多级关联传播。自环和间接环均拒绝。
+- 仍有模型跟随时，来源不能删除，也不能从最后一个分组中移除。必须先修改或解除下游关联。自动目录同步在目录不可用或匹配消失时保留最后有效价。显式重置会解除关联或丢弃手动价，重新匹配目录；无匹配时变为待定价。
+- 管理员查询模型时可以组合 `pricing_method=all|automatic|manual|linked` 与 `pricing_status`。对管理员，两项筛选均针对上游成本。对 AccessKey，`pricing_status` 在分页前按客户端模型统一价筛选：零价为已定价，未设置为未定价。响应分别返回系统币种下的统一价和该密钥的倍率。合法的 `pricing_method` 不生效。上游成本变更不影响该视图。批量设置不改变统一价、收费或额度记账。
+
+> 升级要求：上游迁移 `0031_model_price_reference` 在本分支重编号为 `0033_model_price_reference`。升级前必须备份 PostgreSQL，并在独立数据库验证恢复。必须停止所有旧副本，全部副本升级后再保存关联。迁移追加可空来源列、索引和 RESTRICT 自引用外键，不改变已有 ID 或价格 JSON。旧镜像不识别 0033 迁移账本和价格关联。不得只回退镜像；必须恢复经过演练的升级前数据库备份及匹配镜像，或使用另行验证的兼容回退流程。
+
 ## 界面预览
 
 **分组总览** — 统一查看渠道、模型、凭据数量、流量与健康状态
@@ -153,16 +180,22 @@ Embeddings 有两个独立的原生协议：`openai-embeddings`（`POST /v1/embe
 
 Rerank 使用独立的 `rerank` 协议，在 OpenAI Compatible、New API、GPT-Load API Key 渠道支持 `POST /v1/rerank`。请求使用 `model`、`query` 和纯文本 `documents` 数组，可传 `top_n`、`return_documents` 等上游参数；不支持流式、订阅渠道或协议互转。OpenAI Compatible 的 Base URL 是完整 API 前缀（如 `https://host/v1`），New API / GPT-Load 使用网关根地址；上游必须提供兼容 Rerank 接口。未设置协议过滤器的 AccessKey 也会获得 Rerank 访问能力。仅有 `search_units` 等非 Token 计量时保持未计价，不将其视为 Token 或免费请求。
 
+CLIProxyAPI、New API 和 GPT-Load API Key 渠道支持非流式 `POST /v1/alpha/search`，并透传 Responses 扩展路径。Base URL 使用网关根地址；上游必须实现对应接口。搜索使用 `openai-responses` 协议过滤，保留搜索响应正文，不将响应中的 `usage` 计为模型 Token 用量或费用。CLIProxyAPI 和 New API 可以向上游传递 `previous_response_id` 与 `store`，但不声明存储型 Responses 的查询、删除、取消或输入项接口；GPT-Load 保留这些资源能力。
+
 ### 内置渠道
 
 - **官方与云平台**：OpenAI、Anthropic、Gemini、xAI、Azure OpenAI、AWS Bedrock、Google Vertex AI
-- **常用模型服务**：DeepSeek、Moonshot AI、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（聊天）、Cohere（文本重排序）、OpenCode Go、OpenCode Zen
-- **订阅渠道**：Codex、Claude、Antigravity、Grok
+- **常用模型服务**：DeepSeek、Moonshot AI、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（聊天）、Cohere（文本重排序）、OpenCode Go、OpenCode Zen、Modelflare
+- **订阅渠道**：Codex、Claude、Antigravity、Grok、Muse Code、Devin
 - **自定义**：OpenAI Compatible（任意兼容中转）
 
 OpenCode Go / Zen 使用 API Key，通过现有多协议网关适配器接入原生 Chat Completions、无状态 Responses 创建和 Anthropic Messages，支持流式请求及模型发现。客户端需要选择上游模型支持的协议，这两个预设不自动转换协议。自定义 Base URL 填写不含 `/v1` 的网关根地址；暂不开放 Gemini 原生请求和 Responses 资源操作。Go 客户端应保留编程工具身份及对话会话头。
 
 ### 参数覆盖与协议转换
+
+数组字段覆盖使用 `*`：`{"remove":["/messages/*/reasoning_content"],"set":{"messages":{"*":{"tag":"gateway"}}}}`。通配符遍历已有数组，不创建缺失数组，也不删除数组元素。每条规则先删除字段，再设置字段；后续规则读取前面的结果。显式删除可阻止 DeepSeek 从推理别名补回字段。HTTP 请求体上限按每个进程探测内存的 1/14 计算，限定在 16–128 MiB；探测不到内存时保持 128 MiB。传输、解码及改写后的正文均受此上限约束。WebSocket 保持 10 MiB 上限。
+
+启动时，内存探测取进程可见的最小 cgroup 限额与主机内存中较小的已知值。Go 软内存上限默认为该值的 80%。进程启动环境中的 `GOMEMLIMIT` 优先，包括 `off`；应用后续加载 `.env` 中的该变量不会配置 Go 运行时。启动日志记录两种生效上限。这些上限属于单个进程，不是集群总内存预算。同一主机上的副本应设置容器内存限额。
 
 分组参数覆盖在协议转换前应用。普通参数按客户端协议填写，例如 Responses 的 `max_output_tokens` 会由 SDK 转换成 Anthropic 的 `max_tokens`。对于 Bifrost 对话转换，覆盖规则明确设置、但 SDK 客户端请求结构未定义的顶层字段，会作为扩展参数交给 SDK；是否保留仍取决于 SDK 对目标协议的支持，不会开启任意字段透传。客户端自行附加的未知字段不因此获得透传能力，内容块内已有的缓存标记保持原有行为。
 
@@ -254,6 +287,7 @@ Compose 会把 `.env` 传入容器，Compose 文件中设置的值优先。除�
 | `HTTP_PROXY`                    | 空                                          | HTTP 上游请求的环境代理。                                                                                                                                |
 | `HTTPS_PROXY`                   | 空                                          | HTTPS 上游请求的环境代理。                                                                                                                               |
 | `NO_PROXY`                      | 空                                          | 逗号分隔的不经过环境代理的主机、域名或 IP。                                                                                                              |
+| `UPSTREAM_USER_AGENT_FALLBACK` | 空，使用 `GPT-Load/<version>` | 普通渠道 API 请求、凭据探测、模型发现和 Responses WebSocket 握手的兜底 User-Agent。仅在请求头规则应用后最终 UA 缺失、为空或全是空白时生效，不覆盖规则或客户端提供的非空 UA。例如 `Go-http-client/1.1`（固定值，不随 HTTP 协议变化）。不改变订阅适配器身份。修改后重启。 |
 | `LOG_LEVEL`                     | `info`                                      | 支持 `panic`、`fatal`、`error`、`warn`、`warning`、`info`、`debug`、`trace`；无效值会告警并回退到 `info`。                                               |
 | `LOG_FORMAT`                    | `text`                                      | 支持 `text`、`json`；其他值会导致启动失败。                                                                                                              |
 | `MODELS_DEV_AUTO_SYNC_ENABLED`  | 未设置，初始默认 `true`                     | 未设置时使用管理界面的持久化设置；设置后强制开启或关闭 Models.dev 自动同步，并使管理界面中的同名选项变为只读。                                           |
@@ -345,10 +379,12 @@ Codex、Claude、Antigravity 的 OAuth 自动回调发往固定端口的 `localh
 - 用量与成本是基于上游返回数据的**估算**，用于运行分析和资源评估，不等同于服务商账单或财务对账结果。
 - 系统货币（全局设置 → 货币与计费）可选美元或人民币，人民币需填写"1 USD = X CNY"的汇率。上游价格恒为美元；每笔请求结算时按当时的币种和汇率同时记录美元与本币金额，修改汇率只影响之后的请求，历史费用不变。管理接口、界面和 429 响应按系统货币返回金额；切换币种时，所有 AccessKey 成本额度按汇率换算到新币种并清零已用额度，用量统计只合计当前币种并提示存在其他币种的历史。
 - 每笔请求同时计算两笔钱：**费用**按请求模型（ClientModel）的统一价乘以 AccessKey 倍率，用于成本额度与用量统计；**上游费用**按渠道上游模型的价格乘以分组倍率，是网关付给上游的成本，只对管理员可见。统一价在「模型」页为每个请求模型单独设置，对所有分组和渠道生效，支持阶梯价与 Fast、Ultrafast 模式价；未设置统一价的模型按未定价处理，不回退到上游价格。auto 模型按选中的目标模型收费。
+- Anthropic Advisor 按每次调用的上下文长度独立选档。收费使用 Advisor 对外模型名的统一价，上游成本使用渠道模型价。Advisor 必须属于选中分组，并通过 AccessKey 的模型过滤；请求只走原生路由。Advisor 收据使用 v8（上游成本）和 v9（收费），普通请求仍用 v6/v7，历史记录不重写。全部副本升级后再发送 Advisor 请求。旧镜像无法读取新收据，回滚不能只替换镜像。
 - 订阅渠道依赖上游 OAuth 与兼容协议，可能随上游变化调整。请只接入自己有权使用的账号，并遵守对应服务商条款。
 - 支持推理强度更新的 Codex 模型会在 HTTP 和 WebSocket 中保留 `configuration_update`。Codex CLI 需启用 `--enable reasoning_effort_override`，网关无需实验开关。WebSocket 日志只从同连接、同模型的最近已知已完成父响应继承更新；未知模型和虚拟回退模型不声明支持此能力。Token 中的套餐仅用于展示，实时观测优先，套餐提示不代表可用额度。详见 [Codex 共享能力说明](third_party/cpaembedded/README.md#shared-codex-capabilities)。
 - HTTP Responses 的 `previous_response_id` 续接按协议及现有存储能力自动接入：原生 Responses 且声明由上游管理状态的渠道目前包括 `openai`、`gpt_load`、`xai`、`newapi`、`cliproxyapi`、`sub2api`。按 AccessKey 隔离归属，在当前路由允许时固定原凭据，不受软亲和开关影响；实际状态可用性由上游决定。无状态及转换响应不登记为持久状态。未知 ID（包括升级前或网关外创建的 ID）直接拒绝；Group 参数覆盖不能改写该字段。
 - 原生 Responses WebSocket 使用同端口 `GET /v1/responses`，按渠道声明的实际能力准入，支持 OpenAI、xAI、Codex、Vercel AI Gateway 及符合原生合同的 CPA/sub2api、GPT-Load 端点。兼容客户端携带布尔参数 `stream:true/false`，两者均按 WS 事件流返回。每轮独立检查权限、限流、额度与当前路由，并记录用量及成本。同一连接固定上游身份；不回退 HTTP、不缓存或重放聊天历史。
+- Codex WebSocket 支持 `response.interrupt`，仅中断当前连接正在生成的 `response_id`。控制消息不新增推理 RPM、并发槽或请求日志。中断写入成功且收到匹配的 `incomplete_details.reason=interrupted` 终态后，原请求日志记为成功，仍按实际用量计费，并可在原连接用该 ID 续接。客户端收到的 `incomplete` 终态保持原样；未请求的中断或其他未完成原因仍记为未完成。
 - `responses_websocket_enabled` 默认开启，分组显式设置优先于全局，未覆盖时继承全局。关闭会立即断开受影响的 WS 连接并中断生成；HTTP/SSE 不受影响。重新开启不会恢复旧连接的临时状态。
 - `empty_response_retry` 默认关闭，分组显式设置优先于全局。开启后，流式对话请求在提交给客户端前会先确认上游是否产出内容；上游自然结束却没有任何产出时算作一次失败并换下一个候选重试，但不冷却也不拉黑凭据。重试用尽后仍把上游返回的空响应原样交给客户端。输出预算耗尽、内容过滤、拒答等由终止原因解释的空结果不重试，照常交付。预热（`generate:false`）、带 `previous_response_id` 或 `conversation` 的请求、非对话端点与 WebSocket 均不参与判定；上游持续发出无产出事件时按内置上限照常提交，不会一直压着响应。被重试掉的空回尝试已在上游产生计费，但用量与成本估算只记录最终交付的那次尝试。
 - 完整 `stream_id` 多流与分叉用于 OpenAI、Vercel AI Gateway 和满足端到端条件的 GPT-Load 级联；其余上述渠道串行执行并明确拒绝命名流。预热实际发送 `generate:false`。Codex 与 Vercel AI Gateway 只支持原连接内续接，不能凭旧 ID 跨连接恢复，Codex 还不能使用 `store:true`；Vercel 的 WebSocket 只接受 OpenAI 模型，同一连接换模型会被断开，开启 WebSocket 的 Vercel 分组应只配置 OpenAI 模型；其他渠道的持久续接仍取决于存储能力与有效归属。[Codex SDK 的代理、读取和关闭边界](third_party/cpaembedded/README.md#codex-websocket-session)继续适用。

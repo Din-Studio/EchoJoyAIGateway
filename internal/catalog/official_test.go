@@ -13,30 +13,30 @@ func TestOfficialSnapshotProvidesRepresentableVolcengineArkPrices(t *testing.T) 
 	if !ok || provider.ID != "volcengine" || provider.Name != "Volcengine Ark" {
 		t.Fatalf("Volcengine provider = %#v", provider)
 	}
-	if len(provider.Models) != 17 {
-		t.Fatalf("Volcengine model count = %d, want 17", len(provider.Models))
+	if len(provider.Models) != 19 {
+		t.Fatalf("Volcengine model count = %d, want 19", len(provider.Models))
 	}
 
 	pro := provider.Models["doubao-seed-2-0-pro-260215"]
 	if pro.Cost == nil {
 		t.Fatal("Doubao Seed 2.0 Pro cost = nil")
 	}
-	assertPrice(t, "Doubao base input", pro.Cost.Prices.Input, 474_614_665, true)
-	assertPrice(t, "Doubao base output", pro.Cost.Prices.Output, 2_373_073_326, true)
-	assertPrice(t, "Doubao base cache read", pro.Cost.Prices.CacheRead, 94_922_933, true)
+	assertPrice(t, "Doubao base input", pro.Cost.Prices.Input, 474_990_000, true)
+	assertPrice(t, "Doubao base output", pro.Cost.Prices.Output, 2_374_940_000, true)
+	assertPrice(t, "Doubao base cache read", pro.Cost.Prices.CacheRead, 95_000_000, true)
 	if len(pro.Cost.ContextTiers) != 2 {
 		t.Fatalf("Doubao tiers = %#v", pro.Cost.ContextTiers)
 	}
-	assertPrice(t, "Doubao 32k tier input", pro.Cost.ContextTiers[0].Prices.Input, 711_921_998, true)
-	assertPrice(t, "Doubao 128k tier output", pro.Cost.ContextTiers[1].Prices.Output, 7_119_219_977, true)
+	assertPrice(t, "Doubao 32k tier input", pro.Cost.ContextTiers[0].Prices.Input, 712_480_000, true)
+	assertPrice(t, "Doubao 128k tier output", pro.Cost.ContextTiers[1].Prices.Output, 7_124_820_000, true)
 
 	flash := provider.Models["deepseek-v4-flash-ga-260731"]
 	if flash.Cost == nil {
 		t.Fatal("DeepSeek V4 Flash GA cost = nil")
 	}
-	assertPrice(t, "DeepSeek Flash adjusted input", flash.Cost.Prices.Input, 444_951_249, true)
-	assertPrice(t, "DeepSeek Flash adjusted output", flash.Cost.Prices.Output, 1_334_853_746, true)
-	assertPrice(t, "DeepSeek Flash adjusted cache read", flash.Cost.Prices.CacheRead, 14_831_708, true)
+	assertPrice(t, "DeepSeek Flash adjusted input", flash.Cost.Prices.Input, 445_300_000, true)
+	assertPrice(t, "DeepSeek Flash adjusted output", flash.Cost.Prices.Output, 1_335_900_000, true)
+	assertPrice(t, "DeepSeek Flash adjusted cache read", flash.Cost.Prices.CacheRead, 14_840_000, true)
 
 	// These official schedules depend on output length as well as input length,
 	// which GPT-Load's current Models.dev-compatible tier contract cannot encode.

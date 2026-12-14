@@ -34,6 +34,11 @@ func OpenAI() spec.Module {
 				CatalogProviderID: "openai",
 				EndpointPolicy:    spec.EndpointSDKDefault,
 			},
+			UpstreamRequestID: spec.UpstreamRequestID{
+				PrimaryHeaders:  []string{"X-Request-Id", "Openai-Request-Id", "X-Oai-Request-Id"},
+				BodyPaths:       []string{"id"},
+				FallbackHeaders: []string{"Cf-Ray", "X-Client-Request-Id"},
+			},
 			Routes: []spec.Route{
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationChatCompletion, execution.RouteNative),
 				spec.NewRoute(protocol.OpenAIEmbeddings, execution.OperationEmbeddingsCreate, execution.RouteNative),

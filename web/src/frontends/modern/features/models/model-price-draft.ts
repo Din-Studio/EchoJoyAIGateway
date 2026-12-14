@@ -49,13 +49,19 @@ export function priceDraft(price: PriceSchedules): PriceDraftSchedule[] {
     ...Object.entries(price.mode_schedules).map(([mode, schedule]) => read(mode, schedule)),
   ]
 }
-function validPrice(raw: string): boolean {
-  if (!raw) return true
-  if (!/^\d+(\.\d{1,9})?$/.test(raw)) return false
+const MAX_PRICE_NANO = 9_223_372_036_854_775_807n
+const MULTIPLIER_SCALE = 1_000_000n
+const MAX_MULTIPLIER_MICROS = 1_000_000_000n
+
+function parsePriceNano(raw: string): bigint | null {
+  if (!/^\d+(\.\d{1,9})?$/.test(raw)) return null
   const [whole = '0', fraction = ''] = raw.split('.')
-  return (
-    BigInt(whole) * 1_000_000_000n + BigInt(fraction.padEnd(9, '0')) <= 9_223_372_036_854_775_807n
-  )
+  const nano = BigInt(whole) * 1_000_000_000n + BigInt(fraction.padEnd(9, '0'))
+  return nano <= MAX_PRICE_NANO ? nano : null
+}
+
+function validPrice(raw: string): boolean {
+  return !raw || parsePriceNano(raw) !== null
 }
 export function priceDraftErrors(draft: PriceDraftSchedule[]): Record<string, string> {
   const errors: Record<string, string> = {}
@@ -115,4 +121,109 @@ export function priceDraftRequest(draft: PriceDraftSchedule[]): ModelPriceUpdate
       standard.tiers.length === 0 &&
       priceFields.every((field) => !standard.prices[field].trim()),
   }
+}
+
+export function clonePriceDraft(draft: PriceDraftSchedule[]): PriceDraftSchedule[] {
+  return draft.map((schedule) => ({
+    mode: schedule.mode,
+    prices: { ...schedule.prices },
+    tiers: schedule.tiers.map((tier) => ({
+      key: tier.key,
+      threshold: tier.threshold,
+      prices: { ...tier.prices },
+    })),
+  }))
+}
+
+export function draftSnapshot(draft: PriceDraftSchedule[]): string {
+  return JSON.stringify(
+    draft.map((schedule) => ({
+      mode: schedule.mode,
+      prices: schedule.prices,
+      tiers: schedule.tiers.map((tier) => ({
+        threshold: tier.threshold,
+        prices: tier.prices,
+      })),
+    })),
+  )
+}
+
+export function hasDraftPrices(draft: PriceDraftSchedule[]): boolean {
+  const hasValidSlot = (prices: Record<PriceField, string>) =>
+    priceFields.some((field) => parsePriceNano(prices[field].trim()) !== null)
+  return draft.some(
+    (schedule) =>
+      hasValidSlot(schedule.prices) || schedule.tiers.some((tier) => hasValidSlot(tier.prices)),
+  )
+}
+
+function parsePriceMultiplierMicros(raw: string): bigint | null {
+  const value = raw.trim()
+  if (!/^\d+(?:\.\d{1,6})?$/.test(value)) return null
+  const [whole = '0', fraction = ''] = value.split('.')
+  const micros = BigInt(whole) * MULTIPLIER_SCALE + BigInt(fraction.padEnd(6, '0'))
+  return micros <= MAX_MULTIPLIER_MICROS ? micros : null
+}
+
+function formatPriceNano(nano: bigint): string {
+  const whole = nano / 1_000_000_000n
+  const fraction = (nano % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '')
+  return fraction ? `${whole}.${fraction}` : whole.toString()
+}
+
+function scaleSlots(
+  slots: Record<PriceField, string>,
+  micros: bigint,
+  currency: string,
+): { ok: true; prices: Record<PriceField, string> } | { ok: false; reason: 'overflow' } {
+  const next = { ...slots }
+  for (const field of priceFields) {
+    const raw = slots[field].trim()
+    if (!raw) {
+      next[field] = ''
+      continue
+    }
+    const nano = parsePriceNano(raw)
+    if (nano === null) {
+      next[field] = slots[field]
+      continue
+    }
+    const scaledNano = (nano * micros + MULTIPLIER_SCALE / 2n) / MULTIPLIER_SCALE
+    if (scaledNano > MAX_PRICE_NANO) return { ok: false, reason: 'overflow' }
+    const text = formatPriceNano(scaledNano)
+    const formatted = currency === 'USD' ? text : roundDecimalString(text, 8)
+    if (!validPrice(formatted)) return { ok: false, reason: 'overflow' }
+    next[field] = formatted
+  }
+  return { ok: true, prices: next }
+}
+
+export function scalePriceDraft(
+  base: PriceDraftSchedule[],
+  rawMultiplier: string,
+  currency: string,
+): { ok: true; draft: PriceDraftSchedule[] } | { ok: false; reason: 'invalid' | 'overflow' } {
+  const micros = parsePriceMultiplierMicros(rawMultiplier)
+  if (micros === null) return { ok: false, reason: 'invalid' }
+  const nextDraft: PriceDraftSchedule[] = []
+  for (const schedule of base) {
+    const scaledSchedule = scaleSlots(schedule.prices, micros, currency)
+    if (!scaledSchedule.ok) return scaledSchedule
+    const nextTiers: PriceDraftTier[] = []
+    for (const tier of schedule.tiers) {
+      const scaledTier = scaleSlots(tier.prices, micros, currency)
+      if (!scaledTier.ok) return scaledTier
+      nextTiers.push({
+        key: tier.key,
+        threshold: tier.threshold,
+        prices: scaledTier.prices,
+      })
+    }
+    nextDraft.push({
+      mode: schedule.mode,
+      prices: scaledSchedule.prices,
+      tiers: nextTiers,
+    })
+  }
+  return { ok: true, draft: nextDraft }
 }

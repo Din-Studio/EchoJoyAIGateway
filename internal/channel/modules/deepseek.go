@@ -32,6 +32,11 @@ func DeepSeek() spec.Module {
 				CatalogProviderID: "deepseek",
 				EndpointPolicy:    spec.EndpointSDKDefault,
 			},
+			UpstreamRequestID: spec.UpstreamRequestID{
+				PrimaryHeaders:  []string{"X-Ds-Trace-Id"},
+				BodyPaths:       []string{"id"},
+				FallbackHeaders: []string{"Eo-Log-Uuid"},
+			},
 			Routes: []spec.Route{
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationChatCompletion, execution.RouteNative),
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationListModels, execution.RouteNative),

@@ -51,7 +51,7 @@ type geminiEmbedRequest struct {
 
 // ConvertRequest 将 OpenAI Embeddings 请求转换为 Gemini :batchEmbedContents 正文。
 // 每条文本对应一条子请求；单次条数上限交给上游校验。
-func ConvertRequest(payload []byte, upstreamModel string) ([]byte, Conversion, error) {
+func ConvertRequest(payload []byte, upstreamModel, bodyModel string) ([]byte, Conversion, error) {
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &object); err != nil || object == nil {
 		return nil, Conversion{}, errors.New("Embeddings request must be a JSON object")
@@ -82,7 +82,7 @@ func ConvertRequest(payload []byte, upstreamModel string) ([]byte, Conversion, e
 	requests := make([]geminiEmbedRequest, len(texts))
 	for index, text := range texts {
 		requests[index] = geminiEmbedRequest{
-			Model:                "models/" + upstreamModel,
+			Model:                bodyModel,
 			Content:              geminiContent{Parts: []geminiPart{{Text: text}}},
 			OutputDimensionality: dimensions,
 		}

@@ -99,13 +99,14 @@ func (handler *Handler) prepareAutoModel(ctx context.Context, snapshot *state.Co
 	query.ClientProtocol, query.AccessKey = selectedDialect.Protocol(), key
 	query.Operation, query.RouteRequirement = metadata.Operation, metadata.RouteRequirement
 	query.ResponsesStorePreference = metadata.ResponsesStorePreference
+	query.AdvisorModels = metadata.AdvisorModels
 	view, extractReason := automodel.Extract(selectedDialect.Protocol(), parsed.Body)
 	if !snapshot.RequestRedaction.Empty() {
 		cipher, err := handler.encryption.NewRedactionCipher(key.ID)
 		if err != nil {
 			return parsed, metadata, nil, &reasonRedactionFailed
 		}
-		clean, err := redactOutboundRequest(snapshot.RequestRedaction, selectedDialect.Protocol(), parsed, cipher)
+		clean, err := redactOutboundRequest(snapshot.RequestRedaction, selectedDialect.Protocol(), parsed, handler.RequestBodyLimit(), cipher)
 		if err != nil {
 			return parsed, metadata, nil, &reasonRedactionFailed
 		}
@@ -241,10 +242,15 @@ func (handler *Handler) prepareAutoModel(ctx context.Context, snapshot *state.Co
 	if err != nil {
 		return parsed, metadata, decision, &reasonInvalidProtocolRequest
 	}
-	body, _, err := chosen.Rules.Apply(selectedDialect.Protocol(), metadata.Operation, chosen.Model, rewritten.Body)
-	if err != nil || int64(len(body)) > maxRequestBodyBytes {
+	bodyLimit := handler.RequestBodyLimit()
+	if query.ResponsesWebsocket != nil {
+		bodyLimit = maxWebsocketPayloadBytes
+	}
+	body, _, err := chosen.Rules.ApplyWithLimit(selectedDialect.Protocol(), metadata.Operation, chosen.Model, rewritten.Body, bodyLimit)
+	if err != nil || int64(len(body)) > bodyLimit {
 		return parsed, metadata, decision, &reasonParameterOverrideUnavailable
 	}
+	decision.RemovedParameterPaths = chosen.Rules.RemovedPaths(selectedDialect.Protocol(), metadata.Operation, chosen.Model)
 	rewritten.Body = body
 	updated, err := selectedDialect.InspectRequest(rewritten)
 	if err != nil {
@@ -315,6 +321,7 @@ func (recorder *requestRecorder) autoLogDecision() *automodel.Decision {
 		return nil
 	}
 	copy := *recorder.autoDecision
+	copy.RemovedParameterPaths = nil
 	copy.Selection.ParameterOverrides = nil
 	copy.Selection.TaskFingerprint = ""
 	return &copy

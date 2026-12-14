@@ -10,6 +10,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
 
+	"gpt-load/internal/catalog"
 	"gpt-load/internal/channel"
 	"gpt-load/internal/outboundproxy"
 	"gpt-load/internal/parameteroverride"
@@ -87,7 +88,7 @@ func (s *Service) CreateGroup(ctx context.Context, request GroupCreateRequest) (
 
 	result := GroupCreateResult{}
 	requestedEntries := make([]state.CredentialEntry, 0, len(normalized.credentials.candidates)+len(normalized.stagedCredentialIDs))
-	_, err = s.writeGroupConfig(ctx, func(tx *gorm.DB) error {
+	_, err = s.writeGroupConfigWithCatalog(ctx, func(tx *gorm.DB, catalogSnapshot *catalog.Snapshot) error {
 		if err := lockProxyCatalog(tx); err != nil {
 			return err
 		}
@@ -130,6 +131,9 @@ func (s *Service) CreateGroup(ctx context.Context, request GroupCreateRequest) (
 
 		group.ProxyConfig, err = s.managedProxyOverride(ctx, tx, group.ProxyConfig)
 		if err != nil {
+			return err
+		}
+		if err := seedNewClientModelPricesBeforeGroupWrite(tx, catalogSnapshot, string(normalized.channelID), normalized.models); err != nil {
 			return err
 		}
 		if err := tx.Create(&group).Error; err != nil {

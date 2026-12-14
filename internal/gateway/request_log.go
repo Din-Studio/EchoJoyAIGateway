@@ -45,6 +45,8 @@ type frozenAttemptPricing struct {
 	channelID        string
 	groupID          uint
 	upstreamModel    string
+	models           []state.ModelConfig // immutable group snapshot used to resolve advisor aliases
+	modelFilter      map[string]struct{} // immutable access-key filter from the same request snapshot
 	table            *pricing.Table
 	applicable       bool
 	metadataSet      bool
@@ -64,7 +66,6 @@ type requestRecorder struct {
 	timingStarted        bool
 	finishedAt           time.Time
 	accessKeyID          uint
-	accessKeyMultiplier  pricing.PriceMultiplier
 	currency             pricing.Currency
 	protocol             protocol.Protocol
 	operation            execution.Operation
@@ -81,6 +82,7 @@ type requestRecorder struct {
 	affinityKind         string
 	attempts             []telemetry.Attempt
 	attemptPricing       []frozenAttemptPricing
+	attemptUsage         []usage.Result
 	pendingPricing       frozenAttemptPricing
 	pricingPending       bool
 	outcome              requestOutcome
@@ -88,6 +90,7 @@ type requestRecorder struct {
 	now                  func() time.Time
 	redactor             *redact.Redactor
 	emitted              bool
+	requestBody          []byte
 	// recordBilling reports the request to external billing once emitted; it
 	// is set only when external billing admitted the request.
 	recordBilling func(event telemetry.RequestEvent, chargeNano int64)
@@ -114,12 +117,11 @@ func newRequestRecorder(
 	return &requestRecorder{
 		sink: sink, requestID: requestID, startedAt: startedAt,
 		accessKeyID: accessKeyID, protocol: value, now: now,
-		accessKeyMultiplier: pricing.DefaultPriceMultiplier,
-		currency:            pricing.USDCurrency,
-		pendingRetry:        -1,
-		redactor:            redact.New(),
-		usageApplicable:     true,
-		usage:               notApplicableUsageObservation(),
+		currency:        pricing.USDCurrency,
+		pendingRetry:    -1,
+		redactor:        redact.New(),
+		usageApplicable: true,
+		usage:           notApplicableUsageObservation(),
 	}
 }
 
@@ -178,11 +180,21 @@ func (recorder *requestRecorder) emit() {
 		Attempts:              append([]telemetry.Attempt(nil), recorder.attempts...),
 		Usage:                 recorder.usage,
 		Currency:              recorder.currency,
+		RequestBody:           recorder.requestBody,
 	}
 	recorder.sink.Emit(event)
 	if recorder.recordBilling != nil {
 		recorder.recordBilling(event, recorder.estimatedCostNano())
 	}
+}
+
+// recordRequestBody 为开启请求内容记录的访问密钥保留客户端原始请求体。
+// 网关内请求体只读，直接引用而不复制；截断与落库由请求日志异步完成。
+func (recorder *requestRecorder) recordRequestBody(key state.AccessKeyView, body []byte) {
+	if recorder == nil || !key.RecordRequestBody || len(body) == 0 {
+		return
+	}
+	recorder.requestBody = body
 }
 
 func (recorder *requestRecorder) freezeSensitiveInputErrorSummaries() {
@@ -373,7 +385,8 @@ func (recorder *requestRecorder) recordAttempt(
 		return -1
 	}
 	rules := state.HeaderRules{}
-	if result.HasResponse() && !result.ProviderErrorBeforeCommit {
+	if (result.HasResponse() && !result.ProviderErrorBeforeCommit) ||
+		(result.ExecutionError != nil && result.ExecutionError.Kind == execution.ErrorKindProvider) {
 		rules = selection.Group.HeaderRules
 	}
 	summarySecrets := resolvedErrorSummarySecretValues(
@@ -476,6 +489,7 @@ func (recorder *requestRecorder) appendDecisionAttempt(
 		attempt.ErrorSummary = fixedErrorSummary(attempt.ErrorCode)
 	}
 	recorder.attempts = append(recorder.attempts, attempt)
+	recorder.attemptUsage = append(recorder.attemptUsage, result.Usage)
 	frozen := frozenAttemptPricing{}
 	if recorder.pricingPending {
 		frozen = recorder.pendingPricing
@@ -501,6 +515,8 @@ func (recorder *requestRecorder) completeReason(value reason) {
 	recorder.outcome = requestOutcome{
 		status: telemetry.RequestStatusError, statusCode: value.Status,
 		errorCode: value.Code, errorSummary: value.Message,
+		// A local terminal after dispatch still owns the selected attempt's usage.
+		upstreamModel: recorder.usage.Pricing.UpstreamModel,
 	}
 }
 
@@ -581,7 +597,9 @@ func (recorder *requestRecorder) completeResponse(
 		status: telemetry.RequestStatusError, statusCode: result.StatusCode,
 		errorCode: code, errorSummary: summary, upstreamModel: upstreamModel,
 	}
-	recorder.bindUsage(attemptIndex, result.Usage, false)
+	// 后续上游调用失败时，执行层仍可能报告此前已消耗的用量。
+	usageReported := result.Usage.State == usage.StateComplete || result.Usage.State == usage.StatePartial
+	recorder.bindUsage(attemptIndex, result.Usage, usageReported)
 }
 
 func (recorder *requestRecorder) completeProviderError(
@@ -693,8 +711,22 @@ func quoteFrozenAttempt(
 	if frozen.table == nil {
 		return observation
 	}
-	if clientModel != "" {
-		quote, receipt := frozen.table.QuoteClientModel(clientModel, result, pricingMode, frozen.priceMultipliers.AccessKey)
+	// Clone only advisor calls: upstream evidence must keep its original model IDs.
+	chargeUsage := result
+	mapped := true
+	if result.Advisor != nil {
+		chargeUsage.Advisor = &usage.AdvisorUsage{Calls: append([]usage.ModelTokens(nil), result.Advisor.Calls...)}
+		for index, call := range chargeUsage.Advisor.Calls {
+			name, _ := scheduler.AdvisorModelName(frozen.models, call.Model, frozen.modelFilter)
+			if name == "" {
+				mapped = false
+				break
+			}
+			chargeUsage.Advisor.Calls[index].Model = name
+		}
+	}
+	if clientModel != "" && mapped {
+		quote, receipt := frozen.table.QuoteClientModel(clientModel, chargeUsage, pricingMode, frozen.priceMultipliers.AccessKey)
 		observation.CostState, observation.PricingCompleteness = string(quote.State), string(quote.Completeness)
 		observation.EstimatedCostNanoUSD, observation.ReceiptJSON = int64(quote.EstimatedCostNanoUSD), encodedReceipt(receipt)
 	}
@@ -727,6 +759,19 @@ func effectivePricingMode(requestedMode pricing.Mode) pricing.Mode {
 	return pricing.ModeStandard
 }
 
+func (recorder *requestRecorder) bindFailedAttemptUsage(attemptIndex int) {
+	if recorder == nil {
+		return
+	}
+	result := usage.Result{}
+	if attemptIndex >= 0 && attemptIndex < len(recorder.attemptUsage) {
+		result = recorder.attemptUsage[attemptIndex]
+	}
+	// 失败结果也可能包含已消耗用量，按选中的尝试及其冻结价格归属。
+	reported := result.State == usage.StateComplete || result.State == usage.StatePartial
+	recorder.bindUsage(attemptIndex, result, reported)
+}
+
 func (recorder *requestRecorder) completeTransport(
 	value reason,
 	upstreamModel string,
@@ -745,7 +790,7 @@ func (recorder *requestRecorder) completeTransport(
 		status: telemetry.RequestStatusError, statusCode: value.Status,
 		errorCode: value.Code, errorSummary: summary, upstreamModel: upstreamModel,
 	}
-	recorder.bindUsage(attemptIndex, usage.Result{}, false)
+	recorder.bindFailedAttemptUsage(attemptIndex)
 }
 
 func (recorder *requestRecorder) completeCanceled(
@@ -770,7 +815,7 @@ func (recorder *requestRecorder) completeCanceled(
 		errorCode: code, errorSummary: fixedErrorSummary(code),
 		upstreamModel: upstreamModel,
 	}
-	recorder.bindUsage(attemptIndex, usage.Result{}, false)
+	recorder.bindFailedAttemptUsage(attemptIndex)
 }
 
 func (recorder *requestRecorder) completeDownstreamWrite(status int) {
@@ -856,6 +901,8 @@ func upstreamErrorCode(result UpstreamResult, category health.FailureCategory) s
 	switch {
 	case errors.Is(result.Err, context.Canceled):
 		return "client_canceled"
+	case isConversionUnsupportedResult(result):
+		return reasonProtocolConversionUnsupported.Code
 	case errors.Is(result.Err, ErrUpstreamProtocol):
 		return "upstream_protocol_error"
 	case isTimeoutError(result.Err):

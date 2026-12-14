@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,6 @@ import (
 	"gpt-load/internal/platform/config"
 	"gpt-load/internal/platform/encryption"
 	app_errors "gpt-load/internal/platform/errors"
-	"gpt-load/internal/pricing"
 	"gpt-load/internal/requestlog"
 	"gpt-load/internal/state"
 	stateloader "gpt-load/internal/state/loader"
@@ -80,7 +80,8 @@ type Service struct {
 	recoverSubscriptionCredential     func(context.Context, channel.ID, execution.CredentialSnapshot) (subscriptionruntime.Credential, *execution.ErrorEvidence)
 	discoverSubscriptionModels        func(context.Context, channel.ID, subscriptionruntime.Credential, subscriptionruntime.Target) ([]string, error)
 	observeSubscriptionAccount        func(context.Context, channel.ID, subscriptionruntime.Credential, subscriptionruntime.Target) (subscriptionruntime.Observation, error)
-	consumeSubscriptionResetCredit    func(context.Context, channel.ID, subscriptionruntime.Credential, subscriptionruntime.Target, string) (subscriptionruntime.ResetCreditResult, error)
+	prepareSubscriptionResetCredit    func(context.Context, channel.ID, subscriptionruntime.Credential, subscriptionruntime.Target) (json.RawMessage, error)
+	consumeSubscriptionResetCredit    func(context.Context, channel.ID, subscriptionruntime.Credential, subscriptionruntime.Target, subscriptionruntime.ResetCreditRequest) (subscriptionruntime.ResetCreditResult, error)
 	oauthCallback                     *OAuthCallbackManager
 	now                               func() time.Time
 	publishSnapshot                   func(state.CompileInput) (*state.ConfigSnapshot, error)
@@ -254,12 +255,22 @@ func NewService(
 			}
 			return capability.Observe(ctx, credential, target)
 		},
-		consumeSubscriptionResetCredit: func(ctx context.Context, channelID channel.ID, credential subscriptionruntime.Credential, target subscriptionruntime.Target, requestID string) (subscriptionruntime.ResetCreditResult, error) {
+		prepareSubscriptionResetCredit: func(ctx context.Context, channelID channel.ID, credential subscriptionruntime.Credential, target subscriptionruntime.Target) (json.RawMessage, error) {
+			capability, ok := subscriptions.ResetCreditAction(channelID)
+			if !ok {
+				return nil, app_errors.ErrValidation
+			}
+			if preparer, ok := capability.(subscriptionruntime.ResetCreditPreparer); ok {
+				return preparer.PrepareResetCredit(ctx, credential, target)
+			}
+			return nil, nil
+		},
+		consumeSubscriptionResetCredit: func(ctx context.Context, channelID channel.ID, credential subscriptionruntime.Credential, target subscriptionruntime.Target, request subscriptionruntime.ResetCreditRequest) (subscriptionruntime.ResetCreditResult, error) {
 			capability, ok := subscriptions.ResetCreditAction(channelID)
 			if !ok {
 				return subscriptionruntime.ResetCreditResult{}, app_errors.ErrValidation
 			}
-			return capability.Consume(ctx, credential, target, requestID)
+			return capability.Consume(ctx, credential, target, request)
 		},
 		now:                   time.Now,
 		operationRecoveryWake: make(chan struct{}, 1),
@@ -321,14 +332,22 @@ func subscriptionsDevice(runtime *subscriptionruntime.Runtime, channelID channel
 	return runtime.DeviceAuthorization(channelID)
 }
 
-type configMutationPublication struct {
-	ConfigInput state.CompileInput
-	PriceTable  *pricing.Table
-}
-
 func (s *Service) writeGroupConfig(
 	ctx context.Context,
 	mutate func(*gorm.DB) error,
+	afterCommitBeforePublish func() error,
+) (*state.ConfigSnapshot, error) {
+	return s.writeGroupConfigWithCatalog(ctx, func(tx *gorm.DB, _ *catalog.Snapshot) error {
+		if mutate == nil {
+			return nil
+		}
+		return mutate(tx)
+	}, afterCommitBeforePublish)
+}
+
+func (s *Service) writeGroupConfigWithCatalog(
+	ctx context.Context,
+	mutate func(*gorm.DB, *catalog.Snapshot) error,
 	afterCommitBeforePublish func() error,
 ) (*state.ConfigSnapshot, error) {
 	s.writeMu.Lock()
@@ -354,16 +373,16 @@ func (s *Service) writeGroupConfig(
 
 func (s *Service) writeGroupConfigLocked(
 	ctx context.Context,
-	mutate func(*gorm.DB) error,
+	mutate func(*gorm.DB, *catalog.Snapshot) error,
 	afterCommitBeforePublish func() error,
 ) (*state.ConfigSnapshot, error) {
 	var catalogSnapshot *catalog.Snapshot
 	if s.catalogRuntime != nil {
 		catalogSnapshot = s.catalogRuntime.Load()
 	}
-	publication := configMutationPublication{}
+	var committedInput state.CompileInput
 	err := s.withControlTransaction(ctx, func(tx *gorm.DB) error {
-		if err := mutate(tx); err != nil {
+		if err := mutate(tx, catalogSnapshot); err != nil {
 			return err
 		}
 		if err := reconcileReferencedPrices(tx, catalogSnapshot); err != nil {
@@ -381,18 +400,19 @@ func (s *Service) writeGroupConfigLocked(
 		if _, err := state.Compile(input); err != nil {
 			return mapConfigCompileError(err)
 		}
-		priceTable, err := loadPriceTable(ctx, tx)
-		if err != nil {
+		if err := refreshPriceTable(ctx, tx); err != nil {
 			return err
 		}
-		publication = configMutationPublication{ConfigInput: input, PriceTable: priceTable}
+		committedInput = input
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	s.priceRuntime.Publish(publication.PriceTable)
+	if err := s.publishCommittedPriceTable(ctx); err != nil {
+		return nil, joinCommittedRuntimeRecovery(err, s.recoverCommittedRuntime(ctx, true))
+	}
 	if afterCommitBeforePublish != nil {
 		if err := afterCommitBeforePublish(); err != nil {
 			operationErr := newControlOperationError(stageApplyCommittedRegistryMutation)
@@ -402,7 +422,7 @@ func (s *Service) writeGroupConfigLocked(
 			)
 		}
 	}
-	snapshot, err := s.publishSnapshot(publication.ConfigInput)
+	snapshot, err := s.publishSnapshot(committedInput)
 	if err != nil {
 		operationErr := newControlOperationError(stagePublishCommittedSnapshot)
 		return nil, joinCommittedRuntimeRecovery(
@@ -516,17 +536,14 @@ func (s *Service) recoverCommittedRuntime(ctx context.Context, includePrices boo
 	if _, err := state.Compile(input); err != nil {
 		return fmt.Errorf("compile committed configuration: %w", err)
 	}
-	var priceTable *pricing.Table
 	if includePrices {
 		entries, entriesErr := stateloader.BuildCredentialEntriesWithProxy(ctx, s.db, s.encryption)
 		if entriesErr != nil {
 			return fmt.Errorf("reload committed credentials: %w", entriesErr)
 		}
-		priceTable, err = loadPriceTable(ctx, s.db)
-		if err != nil {
+		if err := s.publishCommittedPriceTable(ctx); err != nil {
 			return fmt.Errorf("reload committed prices: %w", err)
 		}
-		s.priceRuntime.Publish(priceTable)
 		if err := s.registry.ReplaceCredentials(entries); err != nil {
 			return fmt.Errorf("replace committed credentials: %w", err)
 		}
@@ -588,12 +605,14 @@ func (s *Service) runControlTransaction(
 	callback := mutate
 	if announce {
 		callback = func(tx *gorm.DB) error {
-			if err := mutate(tx); err != nil {
-				return err
-			}
+			// Lock the revision row first. Peer writers then see the committed
+			// state before reading or mutating the price graph or catalog.
 			var err error
 			revision, err = bumpClusterConfigRevision(tx, s.now().UnixMilli())
-			return err
+			if err != nil {
+				return err
+			}
+			return mutate(tx)
 		}
 	}
 	err := dbtx.Run(ctx, s.db, dbtx.Options{

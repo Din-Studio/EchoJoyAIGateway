@@ -126,6 +126,10 @@ func (s *Server) HTTPModule() httproute.Module {
 				"/model-prices",
 				s.handleListModelPrices,
 			),
+			controlRoute("control.model-prices.sources", http.MethodGet, "/model-prices/sources", s.handleModelPriceSources),
+			controlRoute("control.model-prices.batch", http.MethodPost, "/model-prices/batch",
+				s.auditMutation(newMutationDescriptor("model_prices_batch", "model_price", staticMutationLocator("model-prices:batch"))),
+				s.handleBatchModelPrices),
 			controlRoute(
 				"control.model-prices.sync",
 				http.MethodPost,
@@ -202,6 +206,7 @@ func (s *Server) HTTPModule() httproute.Module {
 			controlRoute("control.settings.get", http.MethodGet, "/settings", s.handleGetSettings),
 			controlRoute("control.currency", http.MethodGet, "/currency", s.handleCurrency),
 			controlRoute("control.settings.request-redaction.validate", http.MethodPost, "/settings/request-redaction/validate", s.handleValidateRequestRedaction),
+			controlRoute("control.settings.request-redaction.preview", http.MethodPost, "/settings/request-redaction/preview", s.handlePreviewRequestRedaction),
 			controlRoute(
 				"control.settings.update",
 				http.MethodPut,
@@ -535,6 +540,13 @@ func (s *Server) HTTPModule() httproute.Module {
 				http.MethodGet,
 				"/access-keys/:id",
 				s.handleGetAccessKey,
+			),
+			controlRoute(
+				"control.access-keys.record-request-body",
+				http.MethodPut,
+				"/access-keys/record-request-body",
+				s.auditMutation(newMutationDescriptor("access_keys_record_request_body", "access_key", staticMutationLocator("all"))),
+				s.handleSetAccessKeyRecordRequestBody,
 			),
 			controlRoute(
 				"control.access-keys.update",

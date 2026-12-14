@@ -105,6 +105,7 @@ type CredentialItemResponse struct {
 	RecentFailureCount      uint64                         `json:"recent_failure_count"`
 	ConsecutiveFailureCount uint64                         `json:"consecutive_failure_count"`
 	LastFailureCategory     string                         `json:"last_failure_category"`
+	LastFailureSummary      string                         `json:"last_failure_summary,omitempty"`
 	LastStatusCode          *int                           `json:"last_status_code"`
 	CooldownUntilMS         *int64                         `json:"cooldown_until_ms"`
 	LastUsedAtMS            *int64                         `json:"last_used_at_ms,omitempty"`
@@ -473,7 +474,9 @@ func (s *Service) mapCredentialCollection(
 		}
 		peaks := s.rpmPeaks(ctx, cluster.RPMCredential, ids)
 		for i := range records {
-			if peak, ok := peaks[records[i].item.CredentialID]; ok {
+			// 订阅卡固定展示 RPM：查询成功但无记录为 0，查询失败仍保持未知。
+			if peak, ok := peaks[records[i].item.CredentialID]; ok ||
+				(peaks != nil && records[i].item.ConnectionType == string(models.ConnectionTypeSubscription)) {
 				records[i].item.RPMPeakHour = &peak
 			}
 		}

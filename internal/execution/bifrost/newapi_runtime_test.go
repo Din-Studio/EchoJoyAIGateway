@@ -369,13 +369,20 @@ func TestNewAPIUtilityOperationsUseGatewayRoot(t *testing.T) {
 	}
 }
 
-func TestNewAPIResponsesResourceSemanticsFailBeforeDispatch(t *testing.T) {
+func TestNewAPIContinuationReachesUpstream(t *testing.T) {
 	t.Parallel()
 
 	var calls int
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		calls++
-		writer.WriteHeader(http.StatusInternalServerError)
+		var payload map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil ||
+			payload["model"] != "upstream-model" || payload["previous_response_id"] != "resp_123" || payload["store"] != true {
+			t.Errorf("stateful request = %#v, error = %v", payload, err)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusNotImplemented)
+		_, _ = io.WriteString(writer, `{"error":{"message":"upstream does not support stored responses"}}`)
 	}))
 	defer server.Close()
 
@@ -384,21 +391,22 @@ func TestNewAPIResponsesResourceSemanticsFailBeforeDispatch(t *testing.T) {
 		RequestID: "responses-resource", AttemptID: "responses-resource-attempt", Sequence: 1,
 		ChannelID: string(channel.NewAPI), ClientProtocol: protocol.OpenAIResponses,
 		Operation: execution.OperationResponsesCreate, RouteRequirement: execution.RouteRequirementNative,
-		ClientModel: "client-model", UpstreamModel: "upstream-model",
+		ResponsesStorePreference: execution.ResponsesStorePreferenceRequireStored,
+		ClientModel:              "client-model", UpstreamModel: "upstream-model",
 		Method: http.MethodPost, Path: "/v1/responses",
 		Header:       http.Header{"Content-Type": {"application/json"}},
-		Body:         []byte(`{"model":"client-model","input":"hello"}`),
+		Body:         []byte(`{"model":"client-model","input":"hello","previous_response_id":"resp_123","store":true}`),
 		TargetConfig: resolved.TargetConfig,
 		Credential: execution.NewCredentialSnapshot(
 			17, 1, 1, []byte(`{"api_key":"`+testAPIKey+`"}`),
 		),
 	})
 	result := manager.Execute(context.Background(), spec)
-	if err := result.Validate(); err != nil || result.DispatchState != execution.DispatchNotSent || result.Error == nil {
+	if err := result.Validate(); err != nil || result.DispatchState != execution.DispatchMaybeSent || result.StatusCode != http.StatusNotImplemented || result.Error == nil {
 		t.Fatalf("resource result = %+v err=%v", result, err)
 	}
-	if calls != 0 {
-		t.Fatalf("upstream calls = %d, want 0", calls)
+	if calls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", calls)
 	}
 }
 
@@ -497,6 +505,11 @@ func TestNewAPINativeStreamsKeepProtocolWireAndUsage(t *testing.T) {
 
 func newNewAPIManagerForTest(t *testing.T, baseURL string) (*RuntimeManager, channel.ResolvedTarget) {
 	t.Helper()
+	return newNewAPIManagerWithOptionsForTest(t, baseURL, runtimeOptions{allowPrivateNetwork: true})
+}
+
+func newNewAPIManagerWithOptionsForTest(t *testing.T, baseURL string, options runtimeOptions) (*RuntimeManager, channel.ResolvedTarget) {
+	t.Helper()
 
 	registry := channel.NewRegistry()
 	resolved, err := registry.Resolve(
@@ -506,7 +519,7 @@ func newNewAPIManagerForTest(t *testing.T, baseURL string) (*RuntimeManager, cha
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := newRuntimeManager(runtimeOptions{allowPrivateNetwork: true}, registry)
+	manager, err := newRuntimeManager(options, registry)
 	if err != nil {
 		t.Fatal(err)
 	}

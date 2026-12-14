@@ -34,6 +34,7 @@ func TestOpenAIEmbeddingsRuntimeUsesOneTypedRawWireForSupportedChannels(t *testi
 		{name: "OpenAI Compatible complete prefix", channelID: channel.OpenAICompatible, baseSuffix: "/tenant/api/v4", wantPath: "/tenant/api/v4/embeddings"},
 		{name: "Mistral preset", channelID: channel.ID("mistral"), baseSuffix: "/v1", wantPath: "/v1/embeddings"},
 		{name: "Nebius preset", channelID: channel.ID("nebius"), baseSuffix: "/v1", wantPath: "/v1/embeddings"},
+		{name: "SiliconFlow preset", channelID: channel.SiliconFlow, baseSuffix: "/v1", wantPath: "/v1/embeddings"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -94,6 +95,47 @@ func TestOpenAIEmbeddingsRuntimeUsesOneTypedRawWireForSupportedChannels(t *testi
 				t.Fatalf("key-pool calls = %d, want DirectKey only", runtime.keyPoolCalls())
 			}
 		})
+	}
+}
+
+func TestOpenAIEmbeddingsRuntimePreservesProviderInputValidation(t *testing.T) {
+	for _, channelID := range []channel.ID{channel.OpenAI, channel.OpenAICompatible, channel.OpenRouter} {
+		for _, test := range []struct{ name, input string }{
+			{name: "empty text", input: `""`},
+			{name: "text array with empty item", input: `["hello",""]`},
+			{name: "empty array", input: `[]`},
+			{name: "token IDs beyond Go integer bounds", input: `[1,-2,123456789012345678901234567890]`},
+			{name: "token arrays with empty item", input: `[[1,-2],[]]`},
+			{name: "empty token array", input: `[[]]`},
+		} {
+			t.Run(string(channelID)+"/"+test.name, func(t *testing.T) {
+				const responseBody = `{"object":"list","data":[],"model":"provider-model"}`
+				server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+					body, err := io.ReadAll(request.Body)
+					if err != nil {
+						t.Errorf("read request: %v", err)
+						return
+					}
+					var object map[string]json.RawMessage
+					if err := json.Unmarshal(body, &object); err != nil || string(object["input"]) != test.input {
+						t.Errorf("input changed: body=%s err=%v", body, err)
+					}
+					writer.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(writer, responseBody)
+				}))
+				defer server.Close()
+				runtime := newProtocolTestRuntime(t, testRuntimeOptions{
+					allowPrivateNetwork: true,
+					openAIBaseURL:       server.URL,
+				})
+				spec := openAIEmbeddingsSpec(channelID, server.URL+"/v1",
+					[]byte(`{"model":"provider-model","input":`+test.input+`}`))
+				result := runtime.Execute(t.Context(), spec)
+				if result.Error != nil || result.StatusCode != http.StatusOK || string(result.Body) != responseBody {
+					t.Fatalf("input did not reach provider: result=%+v error=%+v", result, result.Error)
+				}
+			})
+		}
 	}
 }
 

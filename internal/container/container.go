@@ -29,6 +29,7 @@ import (
 	"gpt-load/internal/platform/encryption"
 	"gpt-load/internal/platform/httpclient"
 	"gpt-load/internal/platform/httproute"
+	"gpt-load/internal/platform/memlimit"
 	"gpt-load/internal/platform/redact"
 	"gpt-load/internal/pricing"
 	"gpt-load/internal/provideradapter"
@@ -53,6 +54,7 @@ func BuildContainer() (*dig.Container, error) {
 
 	providers := []any{
 		config.Load,
+		memlimit.Detect,
 		func(cfg *config.Config) (encryption.Service, error) {
 			return encryption.NewService(cfg.EncryptionKey)
 		},
@@ -186,8 +188,8 @@ func BuildContainer() (*dig.Container, error) {
 				openAI, openAIResponses, openAIImages, openAIEmbeddings, rerank, decisions, anthropic, gemini, geminiEmbeddings,
 			)
 		},
-		func(registry *channel.Registry) (*bifrostexecutor.RuntimeManager, error) {
-			return bifrostexecutor.NewManagedRuntime(registry)
+		func(registry *channel.Registry, cfg *config.Config) (*bifrostexecutor.RuntimeManager, error) {
+			return bifrostexecutor.NewManagedRuntime(registry, cfg.UpstreamUserAgentFallback)
 		},
 		func(adapters *provideradapter.Registry, credentials *state.CredentialRegistry) *state.Manager {
 			manager := state.NewManager()
@@ -273,7 +275,9 @@ func BuildContainer() (*dig.Container, error) {
 		engine *gin.Engine,
 		registry *httproute.Registry,
 		gatewayHandler *gateway.Handler,
+		memory memlimit.Memory,
 	) error {
+		gatewayHandler.ConfigureRequestBodyLimit(memory)
 		engine.Use(gatewayHandler.DownstreamHeadersMiddleware())
 		return registry.Bind(engine)
 	}); err != nil {
@@ -316,6 +320,7 @@ func newGatewaySharedState(
 		Affinity:          cluster.NewAffinity(client),
 		Concurrency:       concurrency,
 		GuardrailEvidence: cluster.NewGuardrailVerdicts(client, requestaudit.EvidenceTTL),
+		InvalidLineage:    cluster.NewInvalidLineage(client),
 	}
 }
 
@@ -347,10 +352,13 @@ func newProviderAdapterRegistry(
 		{ProviderKind: channel.ProviderJev, Adapter: bifrost},
 		{ProviderKind: channel.ProviderGroq, Adapter: bifrost},
 		{ProviderKind: channel.ProviderXAI, Adapter: bifrost},
+		{ProviderKind: channel.ProviderAlibaba, Adapter: bifrost},
 		{ProviderKind: channel.ProviderCodex, Adapter: cpa},
 		{ProviderKind: channel.ProviderClaude, Adapter: cpa},
 		{ProviderKind: channel.ProviderAntigravity, Adapter: cpa},
 		{ProviderKind: channel.ProviderGrok, Adapter: cpa},
+		{ProviderKind: channel.ProviderMuse, Adapter: cpa},
+		{ProviderKind: channel.ProviderDevin, Adapter: cpa},
 	}
 	return provideradapter.NewRegistry(channels, bindings)
 }

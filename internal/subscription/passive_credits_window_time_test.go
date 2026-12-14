@@ -53,14 +53,11 @@ func TestPassiveCreditsDoNotDiscardWindowEvidence(t *testing.T) {
 			if err := db.Take(&row, "credential_id = ?", credential.ID).Error; err != nil {
 				t.Fatal(err)
 			}
-			var snapshot struct {
-				providerobservation.Snapshot
-				WindowAt int64 `json:"quota_observed_at_ms"`
-			}
+			var snapshot providerobservation.Snapshot
 			if err := json.Unmarshal(row.SnapshotJSON, &snapshot); err != nil {
 				t.Fatal(err)
 			}
-			if *row.ObservedAtMS != 3000 || snapshot.WindowAt != 2000 || snapshot.Credits.Balance != "50" || *snapshot.Credits.ObservedAtMS != 3000 || snapshot.QuotaWindows[0].State != "exhausted" {
+			if row.ObservedAtMS == nil || *row.ObservedAtMS != 2000 || snapshot.Credits.Balance != "50" || *snapshot.Credits.ObservedAtMS != 3000 || snapshot.QuotaWindows[0].State != "exhausted" {
 				t.Fatalf("independent window/credit evidence lost: time=%v snapshot=%s", row.ObservedAtMS, row.SnapshotJSON)
 			}
 			views := registry.Snapshot()
@@ -112,4 +109,88 @@ func TestPassiveCreditsWindowClockPreservesLegacyAndActiveRefresh(t *testing.T) 
 			t.Fatalf("old evidence passed refresh: %s total=%d err=%v", merged.Encoded, total, err)
 		}
 	}
+}
+
+func TestPassiveQuotaSourceWindowPairAndLegacyClockMigration(t *testing.T) {
+	period := int64(18000)
+	t.Run("same-ms WS event supersedes uncommitted handshake on sourced window", func(t *testing.T) {
+		raw := []byte(`{"plan_summary":{},"quota_windows":[{"id":"primary","source_id":"codex","scope":"account","unit":"percent","used":10,"utilization":0.1,"state":"available","window_seconds":18000}]}`)
+		for _, storedAt := range []int64{1000, 2000} {
+			at := int64(2000)
+			merged, observedAt, err := mergePassiveQuotaSamples(raw, &storedAt, PassiveQuotaObservation{
+				ObservedAtMS: at,
+				Preceding: &PassiveQuotaSample{
+					ObservedAtMS: at,
+					Windows:      []providerobservation.QuotaWindow{{SourceID: "codex", WindowSeconds: &period, State: "available", Used: floatPointer(50), Utilization: floatPointer(0.5)}},
+				},
+				Windows: []providerobservation.QuotaWindow{{SourceID: "codex", WindowSeconds: &period, State: "available", Used: floatPointer(60), Utilization: floatPointer(0.6)}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var snapshot providerobservation.Snapshot
+			if err := json.Unmarshal(merged.Encoded, &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			wantUsed := 60.0
+			if storedAt == at {
+				wantUsed = 10.0
+			}
+			if *snapshot.QuotaWindows[0].Used != wantUsed || observedAt != at {
+				t.Fatalf("storedAt=%d got used=%.0f at=%d, want used=%.0f", storedAt, *snapshot.QuotaWindows[0].Used, observedAt, wantUsed)
+			}
+		}
+	})
+
+	t.Run("legacy dev scalar quota_observed_at_ms allows newer window and cleans up", func(t *testing.T) {
+		raw := []byte(`{"plan_summary":{},"quota_windows":[{"id":"primary","source_id":"codex","scope":"account","unit":"percent","used":10,"utilization":0.1,"state":"available","window_seconds":18000}],"credits":{"balance":"50","observed_at_ms":3000},"quota_observed_at_ms":1000}`)
+		storedAt := int64(3000)
+		merged, observedAt, err := mergePassiveQuotaSamples(raw, &storedAt, PassiveQuotaObservation{
+			ObservedAtMS: 2000,
+			Windows:      []providerobservation.QuotaWindow{{SourceID: "codex", WindowSeconds: &period, State: "available", Used: floatPointer(45), Utilization: floatPointer(0.45)}},
+		})
+		if err != nil || !merged.WindowMatched || observedAt != 2000 {
+			t.Fatalf("legacy scalar baseline rejected newer window: matched=%t at=%d err=%v", merged.WindowMatched, observedAt, err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(merged.Encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := fields["quota_observed_at_ms"]; exists {
+			t.Fatalf("legacy scalar quota_observed_at_ms was not removed: %s", merged.Encoded)
+		}
+		var snapshot providerobservation.Snapshot
+		if err := json.Unmarshal(merged.Encoded, &snapshot); err != nil {
+			t.Fatal(err)
+		}
+		if *snapshot.QuotaWindows[0].Used != 45 || snapshot.Credits.Balance != "50" {
+			t.Fatalf("unexpected merged snapshot: %s", merged.Encoded)
+		}
+	})
+
+	t.Run("credit-only flush preserves nil row observed_at_ms", func(t *testing.T) {
+		manager, db, registry, _, credential := newCredentialManagerFixture(t, credentialJSON("access", "refresh", time.Now().Add(time.Hour)))
+		if err := db.Create(&models.CredentialObservation{
+			CredentialID: credential.ID, IdentityFingerprint: "identity", SchemaVersion: 1,
+			ObservationVersion: 1, State: models.CredentialObservationFresh,
+			SnapshotJSON: models.JSON(`{"plan_summary":{"name":"Pro"},"quota_windows":[]}`),
+			ObservedAtMS: nil, UpdatedAtMS: 1000,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		ref, _ := registry.CredentialRef(credential.ID)
+		at := int64(2500)
+		manager.RecordPassiveQuotaObservation(credential.ID, ref.IdentityGeneration, at, nil,
+			&providerobservation.CreditSummary{Balance: "99", ObservedAtMS: &at})
+		if _, err := manager.FlushPassiveQuotaObservations(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var row models.CredentialObservation
+		if err := db.Take(&row, "credential_id = ?", credential.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if row.ObservedAtMS != nil {
+			t.Fatalf("credit-only flush wrote observed_at_ms=%d over nil", *row.ObservedAtMS)
+		}
+	})
 }
