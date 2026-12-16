@@ -28,7 +28,7 @@ func JudgeExecution(attempt ExecutionAttempt, decisionContext DecisionContext) D
 	decisionContext = normalizeDecisionContext(decisionContext)
 	if errors.Is(attempt.DownstreamErr, context.Canceled) ||
 		errors.Is(attempt.DownstreamErr, context.DeadlineExceeded) {
-		if result, ok := canceledModelCooldown(attempt, decisionContext); ok {
+		if result, ok := canceledRateLimitCooldown(attempt, decisionContext); ok {
 			return result
 		}
 		return decision(
@@ -41,7 +41,7 @@ func JudgeExecution(attempt ExecutionAttempt, decisionContext DecisionContext) D
 		)
 	}
 	if attempt.DownstreamErr != nil {
-		if result, ok := canceledModelCooldown(attempt, decisionContext); ok {
+		if result, ok := canceledRateLimitCooldown(attempt, decisionContext); ok {
 			return result
 		}
 		return decision(
@@ -105,7 +105,7 @@ func JudgeExecution(attempt ExecutionAttempt, decisionContext DecisionContext) D
 			RetryNextCandidate,
 			EffectNone,
 			"content.empty_response",
-		), attempt)
+		), attempt, decisionContext)
 	}
 	if attempt.DispatchState == execution.DispatchNotSent {
 		if result, ok := candidatePreparationDecision(attempt.Evidence); ok {
@@ -138,7 +138,7 @@ func JudgeExecution(attempt ExecutionAttempt, decisionContext DecisionContext) D
 				category := classifyExecutionEvidence(attempt)
 				result := decisionForExecutionCategory(category, attempt, decisionContext)
 				result = decisionContext.ErrorRules.apply(result, attempt, decisionContext)
-				return constrainCommittedDecision(result, attempt)
+				return constrainCommittedDecision(result, attempt, decisionContext)
 			}
 			return decision(FailureCategoryAmbiguous, originForEvidence(attempt.Evidence), attempt.Evidence.ScopeHint,
 				RetryNone, EffectNone, "fallback.not_sent")
@@ -220,12 +220,49 @@ func JudgeExecution(attempt ExecutionAttempt, decisionContext DecisionContext) D
 		result.RuleID = "safety.replay_unknown"
 	}
 	result = constrainOperationReplay(result, attempt, decisionContext)
-	return constrainCommittedDecision(result, attempt)
+	return constrainCommittedDecision(result, attempt, decisionContext)
 }
 
-func canceledModelCooldown(attempt ExecutionAttempt, decisionContext DecisionContext) (Decision, bool) {
-	if attempt.DispatchState != execution.DispatchMaybeSent || !decisionContext.Operation.UsesModelCooldown() ||
-		attempt.Evidence == nil || attempt.Evidence.Hint != execution.FailureHintRateLimited ||
+const channelHTTP429CooldownRuleID RuleID = "rate_limit.credential.channel_429_cooldown"
+
+func effectiveStatusCode(attempt ExecutionAttempt) int {
+	if attempt.StatusCode != 0 {
+		return attempt.StatusCode
+	}
+	if attempt.Evidence != nil {
+		return attempt.Evidence.StatusCode
+	}
+	return 0
+}
+
+func http429CredentialCooldownApplies(attempt ExecutionAttempt, decisionContext DecisionContext) bool {
+	if decisionContext.HTTP429CredentialCooldown <= 0 || attempt.Evidence == nil {
+		return false
+	}
+	if originForEvidence(attempt.Evidence) != execution.ErrorOriginUpstream {
+		return false
+	}
+	if attempt.Evidence.Kind != execution.ErrorKindHTTP && attempt.Evidence.Kind != execution.ErrorKindProvider {
+		return false
+	}
+	if attempt.Evidence.ScopeHint == execution.ErrorScopeRequest {
+		return false
+	}
+	return effectiveStatusCode(attempt) == http.StatusTooManyRequests
+}
+
+func canceledRateLimitCooldown(attempt ExecutionAttempt, decisionContext DecisionContext) (Decision, bool) {
+	if attempt.DispatchState != execution.DispatchMaybeSent || attempt.Evidence == nil {
+		return Decision{}, false
+	}
+	if http429CredentialCooldownApplies(attempt, decisionContext) &&
+		classifyExecutionEvidence(attempt) == FailureCategoryRateLimited {
+		result := rateLimitDecision(attempt, decisionContext)
+		result.Retry = RetryNone
+		return result, result.Effect == EffectCooldownCredential
+	}
+	if !decisionContext.Operation.UsesModelCooldown() ||
+		attempt.Evidence.Hint != execution.FailureHintRateLimited ||
 		(attempt.Evidence.Kind != execution.ErrorKindHTTP && attempt.Evidence.Kind != execution.ErrorKindProvider) ||
 		(attempt.Evidence.ScopeHint != "" && attempt.Evidence.ScopeHint != execution.ErrorScopeModel) ||
 		(attempt.Evidence.OriginHint != "" && attempt.Evidence.OriginHint != execution.ErrorOriginUpstream) {
@@ -297,10 +334,7 @@ func (attempt ExecutionAttempt) ResponseStarted() bool {
 }
 
 func classifyExecutionEvidence(attempt ExecutionAttempt) FailureCategory {
-	statusCode := attempt.StatusCode
-	if statusCode == 0 && attempt.Evidence != nil {
-		statusCode = attempt.Evidence.StatusCode
-	}
+	statusCode := effectiveStatusCode(attempt)
 	markers := ""
 	if attempt.Evidence != nil {
 		if statusCode == http.StatusUnauthorized && attempt.Evidence.ReplaySafety == execution.ReplaySafetyUnknown &&
@@ -365,8 +399,10 @@ func decisionForExecutionCategory(
 	attempt ExecutionAttempt,
 	decisionContext DecisionContext,
 ) Decision {
-	if transientCapacity, ok := transientCapacityDecision(attempt); ok {
-		return transientCapacity
+	if !http429CredentialCooldownApplies(attempt, decisionContext) {
+		if transientCapacity, ok := transientCapacityDecision(attempt); ok {
+			return transientCapacity
+		}
 	}
 	origin := originForEvidence(attempt.Evidence)
 	scope := attempt.Evidence.ScopeHint
@@ -611,6 +647,32 @@ func decision(
 func rateLimitDecision(attempt ExecutionAttempt, decisionContext DecisionContext) Decision {
 	scope := attempt.Evidence.ScopeHint
 	retry := retryUnlessExplicitlyUnknown(attempt.Evidence)
+	if http429CredentialCooldownApplies(attempt, decisionContext) {
+		result := decision(
+			FailureCategoryRateLimited,
+			originForEvidence(attempt.Evidence),
+			execution.ErrorScopeCredential,
+			retry,
+			EffectCooldownCredential,
+			channelHTTP429CooldownRuleID,
+		)
+		result.QuotaCooldown = true
+		until := attempt.Now.Add(decisionContext.HTTP429CredentialCooldown)
+		if attempt.Evidence.RetryAfter > 0 {
+			if candidate := attempt.Now.Add(attempt.Evidence.RetryAfter); candidate.After(until) {
+				until = candidate
+			}
+		}
+		header := attempt.Header
+		if len(header) == 0 {
+			header = attempt.Evidence.Header
+		}
+		if candidate, ok := ParseExplicitRetryAfter(header, attempt.Now); ok && candidate.After(until) {
+			until = candidate
+		}
+		result.CooldownUntil = until
+		return result
+	}
 	modelScoped := decisionContext.Operation.UsesModelCooldown() && (scope == "" || scope == execution.ErrorScopeModel)
 	if scope == "" && decisionContext.Operation.Valid() && !decisionContext.Operation.UsesModelCooldown() {
 		return decision(FailureCategoryRateLimited, originForEvidence(attempt.Evidence), execution.ErrorScopeRequest,
@@ -710,7 +772,7 @@ func authenticationDecision(attempt ExecutionAttempt, decisionContext DecisionCo
 	)
 }
 
-func constrainCommittedDecision(result Decision, attempt ExecutionAttempt) Decision {
+func constrainCommittedDecision(result Decision, attempt ExecutionAttempt, decisionContext DecisionContext) Decision {
 	if !attempt.DownstreamCommitted {
 		return result
 	}
@@ -724,7 +786,7 @@ func constrainCommittedDecision(result Decision, attempt ExecutionAttempt) Decis
 			result.Effect, result.CooldownUntil = EffectNone, time.Time{}
 		}
 	case EffectCooldownCredential, EffectRecordCredentialFailure:
-		if !trustedCommittedCredentialEffect(result, attempt.Evidence) {
+		if !trustedCommittedCredentialEffect(result, attempt, decisionContext) {
 			result.Effect = EffectNone
 			result.CooldownUntil = time.Time{}
 		}
@@ -745,12 +807,17 @@ func constrainCommittedDecision(result Decision, attempt ExecutionAttempt) Decis
 
 func trustedCommittedCredentialEffect(
 	result Decision,
-	evidence *execution.ErrorEvidence,
+	attempt ExecutionAttempt,
+	decisionContext DecisionContext,
 ) bool {
+	evidence := attempt.Evidence
 	if evidence == nil || result.Scope != execution.ErrorScopeCredential {
 		return false
 	}
-	if evidence.ScopeHint == execution.ErrorScopeCredential {
+	if evidence.ScopeHint == execution.ErrorScopeCredential ||
+		result.RuleID == channelHTTP429CooldownRuleID ||
+		(result.Effect == EffectCooldownCredential && result.QuotaCooldown &&
+			http429CredentialCooldownApplies(attempt, decisionContext)) {
 		return true
 	}
 	return result.Effect == EffectRecordCredentialFailure &&

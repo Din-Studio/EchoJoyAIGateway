@@ -1222,11 +1222,12 @@ func (handler *Handler) executeAttempts(
 			method = parsed.Method
 		}
 		return health.DecisionContext{
-			ErrorRules:               selection.Group.ErrorRules,
-			DefaultRateLimitCooldown: defaultRateLimitCooldown,
-			CredentialRefreshable:    credentialRefreshable,
-			Method:                   method,
-			Operation:                operation,
+			ErrorRules:                selection.Group.ErrorRules,
+			DefaultRateLimitCooldown:  defaultRateLimitCooldown,
+			HTTP429CredentialCooldown: selection.Group.HTTP429CredentialCooldown,
+			CredentialRefreshable:     credentialRefreshable,
+			Method:                    method,
+			Operation:                 operation,
 		}
 	}
 	recordCandidatePreparationFailure := func(
@@ -1710,7 +1711,7 @@ func (handler *Handler) executeAttempts(
 				)
 				recorder.completeCanceled(ginContext.Request.Context(), 0, recordedAttempt)
 			}
-			if decision.Effect == health.EffectCooldownModel {
+			if decision.Effect == health.EffectCooldownModel || decision.Effect == health.EffectCooldownCredential {
 				handler.applyGroupDecisionEffect(selection.Group, ref, 0, decision, result.StatusCode, attemptNow, optionalModelValue(selection.UpstreamModelID))
 			}
 			return

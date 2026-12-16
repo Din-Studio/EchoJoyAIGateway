@@ -185,7 +185,7 @@ The CLIProxyAPI, New API, and GPT-Load API-key channels support non-streaming `P
 ### Built-in channels
 
 - **Official and cloud** — OpenAI, Anthropic, Gemini, xAI, Azure OpenAI, AWS Bedrock, Google Vertex AI
-- **Model services** — DeepSeek, Moonshot AI, SiliconFlow, Zhipu AI, Alibaba, Volcengine, OpenRouter, Cline, Groq, Vercel AI Gateway, Jev, Cerebras, Mistral, Nebius, Parasail, Wafer, Hugging Face (Chat), Cohere (text reranking), OpenCode Go, OpenCode Zen, Modelflare
+- **Model services** — DeepSeek, Moonshot AI, Kimi Code, SiliconFlow, Zhipu AI, Alibaba, Volcengine, OpenRouter, Cline, Groq, Vercel AI Gateway, Jev, Cerebras, Mistral, Nebius, Parasail, Wafer, Hugging Face (Chat), Cohere (text reranking), OpenCode Go, OpenCode Zen, Modelflare
 - **Subscription** — Codex, Claude, Antigravity, Grok, Muse Code, Devin
 - **Custom** — OpenAI Compatible (any compatible relay)
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 
 	"golang.org/x/net/http/httpguts"
@@ -169,6 +170,10 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 	if err != nil {
 		return definition{}, err
 	}
+	rateLimitPolicy, err := compileRateLimitPolicy(id, source.RateLimitPolicy)
+	if err != nil {
+		return definition{}, err
+	}
 
 	fixedBaseURL := ""
 	var fixedTargetConfig json.RawMessage
@@ -225,6 +230,7 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 		capabilities:            cloneCapabilityBindings(source.Capabilities),
 		responseScrub:           responseScrub,
 		upstreamRequestID:       upstreamRequestID,
+		rateLimitPolicy:         rateLimitPolicy,
 		endpointPolicy:          source.Provider.EndpointPolicy,
 		fixedBaseURL:            fixedBaseURL,
 		fixedTargetConfig:       fixedTargetConfig,
@@ -679,6 +685,20 @@ func cloneUpstreamRequestID(source spec.UpstreamRequestID) spec.UpstreamRequestI
 		BodyPaths:       append([]string(nil), source.BodyPaths...),
 		FallbackHeaders: append([]string(nil), source.FallbackHeaders...),
 	}
+}
+
+// maxHTTP429CredentialCooldown stays within the 30-day Redis credential health TTL.
+const maxHTTP429CredentialCooldown = 30 * 24 * time.Hour
+
+func compileRateLimitPolicy(channelID string, source spec.RateLimitPolicy) (spec.RateLimitPolicy, error) {
+	if source.HTTP429CredentialCooldown < 0 || source.HTTP429CredentialCooldown > maxHTTP429CredentialCooldown {
+		return spec.RateLimitPolicy{}, fmt.Errorf(
+			"channel %q has invalid HTTP 429 credential cooldown %s",
+			channelID,
+			source.HTTP429CredentialCooldown,
+		)
+	}
+	return source, nil
 }
 
 func cloneCapabilityBindings(source spec.CapabilityBindings) spec.CapabilityBindings {

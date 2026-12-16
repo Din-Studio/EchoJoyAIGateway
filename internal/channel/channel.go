@@ -40,6 +40,7 @@ const (
 	OpenAICompatible = spec.OpenAICompatible
 	DeepSeek         = spec.DeepSeek
 	MoonshotAI       = spec.MoonshotAI
+	KimiCode         = spec.KimiCode
 	SiliconFlow      = spec.SiliconFlow
 	ZhipuAI          = spec.ZhipuAI
 	Alibaba          = spec.Alibaba
@@ -526,6 +527,15 @@ func (r *Registry) UpstreamRequestID(id ID) (spec.UpstreamRequestID, bool) {
 	return cloneUpstreamRequestID(definition.upstreamRequestID), true
 }
 
+// RateLimitPolicy returns the channel-owned rate-limit cooldown policy.
+func (r *Registry) RateLimitPolicy(id ID) (spec.RateLimitPolicy, bool) {
+	definition, ok := r.lookup(id)
+	if !ok {
+		return spec.RateLimitPolicy{}, false
+	}
+	return definition.rateLimitPolicy, true
+}
+
 // SupportsAuthorizationMethod reports whether a subscription channel declares one entry flow.
 func (r *Registry) SupportsAuthorizationMethod(id ID, method AuthorizationMethod) bool {
 	descriptor, ok := r.Get(id)
@@ -735,6 +745,7 @@ type definition struct {
 	capabilities            spec.CapabilityBindings
 	responseScrub           spec.ResponseScrub
 	upstreamRequestID       spec.UpstreamRequestID
+	rateLimitPolicy         spec.RateLimitPolicy
 	endpointPolicy          spec.EndpointPolicy
 	fixedBaseURL            string
 	fixedTargetConfig       json.RawMessage
