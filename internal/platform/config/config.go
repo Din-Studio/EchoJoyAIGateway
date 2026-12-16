@@ -112,11 +112,10 @@ type LingyingBillingConfig struct {
 // maxLingyingDeliveryBatchSize is the most reports Lingying accepts in one batch.
 const maxLingyingDeliveryBatchSize = 100
 
-// AccessTokenConfig verifies OIDC / Casdoor (and legacy EchoJoyAuth) access
-// tokens, which a data-plane request may present instead of an access key.
-// Leaving both JWKSURL and Issuer empty turns access tokens off. When JWKSURL
-// is unset, Issuer must be an http(s) URL so jwks_uri can be resolved via OIDC
-// Discovery; Audience is optional.
+// AccessTokenConfig verifies OIDC / Casdoor access tokens, which a data-plane
+// request may present instead of an access key. Leaving both JWKSURL and Issuer
+// empty turns access tokens off. Issuer must be an http(s) URL; when JWKSURL is
+// unset, jwks_uri is resolved via OIDC Discovery. Audience is optional.
 type AccessTokenConfig struct {
 	JWKSURL  string
 	Issuer   string
@@ -282,28 +281,24 @@ func parseLingyingBillingConfig() (LingyingBillingConfig, error) {
 	return value, nil
 }
 
-// parseAccessTokenConfig reads ECHOJOY_AUTH_JWKS_URL, ECHOJOY_AUTH_ISSUER and
-// ECHOJOY_AUTH_AUDIENCE.
+// parseAccessTokenConfig reads AUTH_JWKS_URL, AUTH_ISSUER and AUTH_AUDIENCE.
 func parseAccessTokenConfig() (AccessTokenConfig, error) {
 	value := AccessTokenConfig{
-		JWKSURL:  strings.TrimSpace(os.Getenv("ECHOJOY_AUTH_JWKS_URL")),
-		Issuer:   strings.TrimSpace(os.Getenv("ECHOJOY_AUTH_ISSUER")),
-		Audience: strings.TrimSpace(os.Getenv("ECHOJOY_AUTH_AUDIENCE")),
+		JWKSURL:  strings.TrimSpace(os.Getenv("AUTH_JWKS_URL")),
+		Issuer:   strings.TrimSpace(os.Getenv("AUTH_ISSUER")),
+		Audience: strings.TrimSpace(os.Getenv("AUTH_AUDIENCE")),
 	}
 	if value.JWKSURL == "" && value.Issuer == "" {
 		return AccessTokenConfig{}, nil
 	}
 	if value.Issuer == "" {
-		return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL and ECHOJOY_AUTH_ISSUER must be set together")
-	}
-	if value.JWKSURL != "" {
-		if !isHTTPURL(value.JWKSURL) {
-			return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL must be an http or https URL")
-		}
-		return value, nil
+		return AccessTokenConfig{}, errors.New("AUTH_ISSUER is required when AUTH_JWKS_URL is set")
 	}
 	if !isHTTPURL(value.Issuer) {
-		return AccessTokenConfig{}, errors.New("ECHOJOY_AUTH_JWKS_URL is required when ECHOJOY_AUTH_ISSUER is not an http or https URL")
+		return AccessTokenConfig{}, errors.New("AUTH_ISSUER must be an http or https URL")
+	}
+	if value.JWKSURL != "" && !isHTTPURL(value.JWKSURL) {
+		return AccessTokenConfig{}, errors.New("AUTH_JWKS_URL must be an http or https URL")
 	}
 	return value, nil
 }

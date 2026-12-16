@@ -27,9 +27,9 @@ config:
   lingyingBillingBaseUrl: "http://lingying-gateway.lingying-gateway.svc.cluster.local"
   lingyingUsageDeliveryBatchSize: "100"
   # Casdoor OIDC verification (matches lingying-gateway OIDC_ISSUER)
-  echojoyAuthIssuer: "https://auth.dev.echojoy.cn"
-  echojoyAuthJwksUrl: "https://auth.dev.echojoy.cn/.well-known/jwks"
-  echojoyAuthAudience: ""
+  authIssuer: "https://auth.dev.echojoy.cn"
+  authJwksUrl: "https://auth.dev.echojoy.cn/.well-known/jwks"
+  authAudience: ""
 
 secret:
   existingSecret: "ai-gateway-secrets"

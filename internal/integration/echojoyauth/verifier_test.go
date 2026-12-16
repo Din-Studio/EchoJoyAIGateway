@@ -20,7 +20,7 @@ import (
 	"gpt-load/internal/platform/config"
 )
 
-const testIssuer = "echojoyauth"
+const testIssuer = "https://auth.example.com"
 
 func ecJWK(pub *ecdsa.PublicKey, kid, use, alg string) map[string]string {
 	coordBytes := (pub.Curve.Params().BitSize + 7) / 8
@@ -100,7 +100,7 @@ func sign(t *testing.T, key any, method jwt.SigningMethod, kid string, claims jw
 
 func validClaims() jwt.MapClaims {
 	return jwt.MapClaims{
-		"sub": "user-1", "iss": testIssuer, "aud": []string{"lingying"}, "sts": "active",
+		"sub": "user-1", "iss": testIssuer, "aud": []string{"lingying"}, "isForbidden": false,
 		"exp": time.Now().Add(time.Hour).Unix(),
 	}
 }
@@ -119,7 +119,7 @@ func TestVerifierReturnsTheSubjectOfAValidToken(t *testing.T) {
 	}
 }
 
-func TestVerifierSupportsCasdoorRS256WithoutStsAndRejectsForbidden(t *testing.T) {
+func TestVerifierSupportsCasdoorTokensAndRejectsForbidden(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +166,7 @@ func TestVerifierSupportsCasdoorRS256WithoutStsAndRejectsForbidden(t *testing.T)
 		}
 	}
 
-	// RS256 without legacy "sts" claim succeeds
+	// RS256 succeeds
 	rs256Tok := sign(t, rsaKey, jwt.SigningMethodRS256, "cert-built-in", casdoorClaims())
 	if userID, err := verifier.UserID(context.Background(), rs256Tok); err != nil || userID != "7d0c1f9e-0000-4000-8000-000000000000" {
 		t.Fatalf("RS256 UserID = (%q, %v), want user uuid", userID, err)
@@ -182,6 +182,13 @@ func TestVerifierSupportsCasdoorRS256WithoutStsAndRejectsForbidden(t *testing.T)
 	es384Tok := sign(t, ec384Key, jwt.SigningMethodES384, "ec-384", casdoorClaims())
 	if userID, err := verifier.UserID(context.Background(), es384Tok); err != nil || userID != "7d0c1f9e-0000-4000-8000-000000000000" {
 		t.Fatalf("ES384 UserID = (%q, %v), want user uuid", userID, err)
+	}
+
+	// Legacy "sts" claim is ignored when isForbidden is false
+	withLegacySts := casdoorClaims()
+	withLegacySts["sts"] = "banned"
+	if userID, err := verifier.UserID(context.Background(), sign(t, rsaKey, jwt.SigningMethodRS256, "cert-built-in", withLegacySts)); err != nil || userID != "7d0c1f9e-0000-4000-8000-000000000000" {
+		t.Fatalf("legacy sts ignored UserID = (%q, %v), want user uuid", userID, err)
 	}
 
 	// isForbidden=true is rejected
@@ -275,7 +282,6 @@ func TestVerifierRejectsInvalidTokens(t *testing.T) {
 		{"no exp", sign(t, private, jwt.SigningMethodES256, "k1", with("exp", nil))},
 		{"wrong issuer", sign(t, private, jwt.SigningMethodES256, "k1", with("iss", "someone-else"))},
 		{"wrong audience", sign(t, private, jwt.SigningMethodES256, "k1", with("aud", []string{"other"}))},
-		{"inactive user", sign(t, private, jwt.SigningMethodES256, "k1", with("sts", "banned"))},
 		{"forbidden user", sign(t, private, jwt.SigningMethodES256, "k1", with("isForbidden", true))},
 		{"no subject", sign(t, private, jwt.SigningMethodES256, "k1", with("sub", nil))},
 		{"foreign signature", sign(t, other, jwt.SigningMethodES256, "k1", validClaims())},

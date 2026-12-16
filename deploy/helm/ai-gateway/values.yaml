@@ -72,9 +72,9 @@ config:
   lingyingBillingBaseUrl: ""
   lingyingUsageDeliveryBatchSize: "100"
   # OIDC / Casdoor access token verification
-  echojoyAuthIssuer: ""
-  echojoyAuthJwksUrl: ""
-  echojoyAuthAudience: ""
+  authIssuer: ""
+  authJwksUrl: ""
+  authAudience: ""
   # Extra key-value pairs appended to ConfigMap
   extra: {}
 

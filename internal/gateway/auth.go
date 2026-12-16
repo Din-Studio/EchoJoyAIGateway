@@ -15,7 +15,7 @@ type keyHasher interface {
 	Hash(string) string
 }
 
-// AccessTokenVerifier resolves an EchoJoyAuth access token to its user id.
+// AccessTokenVerifier resolves an OIDC / Casdoor access token to its user id.
 // *echojoyauth.Verifier implements it; nil turns access tokens off.
 type AccessTokenVerifier interface {
 	UserID(ctx context.Context, token string) (string, error)

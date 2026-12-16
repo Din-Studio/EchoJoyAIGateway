@@ -63,15 +63,15 @@ Parameters:
   RedisAddrs:
     Type: String
     Default: 172.31.15.11:6379,172.31.31.11:6379,172.31.47.11:6379
-  EchoJoyAuthJwksUrl:
+  AuthJwksUrl:
     Type: String
     Default: ""
-    Description: OIDC / Casdoor 的 JWKS 地址（可留空，当 EchoJoyAuthIssuer 为 http(s) URL 时自动走 OIDC Discovery）；与 EchoJoyAuthIssuer 同时为空时关闭 access token
-  EchoJoyAuthIssuer:
+    Description: OIDC / Casdoor 的 JWKS 地址（可留空，留空时通过 AuthIssuer 自动走 OIDC Discovery）；与 AuthIssuer 同时为空时关闭 access token
+  AuthIssuer:
     Type: String
     Default: ""
-    Description: OIDC / Casdoor 的 Issuer（与灵影的 AUTH_TOKEN_ISSUER / OIDC_ISSUER 一致）
-  EchoJoyAuthAudience:
+    Description: OIDC / Casdoor 的 Issuer（必须为 http(s) URL，与灵影的 AUTH_TOKEN_ISSUER / OIDC_ISSUER 一致）
+  AuthAudience:
     Type: String
     Default: ""
     Description: OIDC / Casdoor 的 Audience（可选，与灵影的 AUTH_AUDIENCE / OIDC_CLIENT_ID 一致）
@@ -482,9 +482,9 @@ Resources:
             # 每次批量投递最多带的用量条数；100 是灵影批量接口允许的上限，不能再调大
             - {Name: LINGYING_USAGE_DELIVERY_BATCH_SIZE, Value: "100"}
             # OIDC / Casdoor access token：离线校验 JWT（支持 RSA/EC），遇到未知 kid 时拉取 JWKS（至多 5 分钟一次）
-            - {Name: ECHOJOY_AUTH_JWKS_URL, Value: !Ref EchoJoyAuthJwksUrl}
-            - {Name: ECHOJOY_AUTH_ISSUER, Value: !Ref EchoJoyAuthIssuer}
-            - {Name: ECHOJOY_AUTH_AUDIENCE, Value: !Ref EchoJoyAuthAudience}
+            - {Name: AUTH_JWKS_URL, Value: !Ref AuthJwksUrl}
+            - {Name: AUTH_ISSUER, Value: !Ref AuthIssuer}
+            - {Name: AUTH_AUDIENCE, Value: !Ref AuthAudience}
           Secrets:
             - Name: AUTH_KEY
               ValueFrom: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SsmPrefix}/AUTH_KEY

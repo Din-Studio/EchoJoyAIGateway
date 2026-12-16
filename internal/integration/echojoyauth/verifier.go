@@ -1,6 +1,5 @@
-// Package echojoyauth verifies OIDC / Casdoor (and legacy EchoJoyAuth) access
-// tokens offline using asymmetric signing keys published via JWKS (direct URL
-// or OIDC Discovery).
+// Package echojoyauth verifies OIDC / Casdoor access tokens offline using
+// asymmetric signing keys published via JWKS (direct URL or OIDC Discovery).
 package echojoyauth
 
 import (
@@ -64,18 +63,6 @@ type claims struct {
 	jwt.RegisteredClaims
 	// IsForbidden is Casdoor's disabled-user flag.
 	IsForbidden bool `json:"isForbidden,omitempty"`
-	// Status is the legacy EchoJoyAuth status claim; when present, only "active" may call.
-	Status string `json:"sts,omitempty"`
-}
-
-func (c *claims) isActive() bool {
-	if c.IsForbidden {
-		return false
-	}
-	if c.Status != "" && c.Status != "active" {
-		return false
-	}
-	return true
 }
 
 type discoveryDocument struct {
@@ -84,7 +71,7 @@ type discoveryDocument struct {
 }
 
 // Verifier checks the signature, issuer, audience (when configured), expiry
-// and user status of an OIDC / Casdoor (or legacy EchoJoyAuth) access token.
+// and user status of an OIDC / Casdoor access token.
 type Verifier struct {
 	jwksURL  string
 	issuer   string
@@ -136,7 +123,7 @@ func (v *Verifier) UserID(ctx context.Context, token string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !parsed.isActive() {
+	if parsed.IsForbidden {
 		return "", errInactive
 	}
 	subject := strings.TrimSpace(parsed.Subject)

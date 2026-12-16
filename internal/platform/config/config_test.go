@@ -244,28 +244,27 @@ func TestLoadLingyingDeliveryBatchSize(t *testing.T) {
 	}
 }
 
-func TestLoadAccessTokenRequiresJWKSAndIssuerTogether(t *testing.T) {
+func TestLoadAccessTokenConfig(t *testing.T) {
 	for _, test := range []struct {
 		name, jwksURL, issuer, audience string
 		want                            AccessTokenConfig
 		wantErr                         bool
 	}{
 		{name: "unset"},
-		{name: "set", jwksURL: "https://auth.example/.well-known/jwks.json", issuer: "echojoyauth", audience: "lingying",
-			want: AccessTokenConfig{JWKSURL: "https://auth.example/.well-known/jwks.json", Issuer: "echojoyauth", Audience: "lingying"}},
 		{name: "casdoor direct jwks", jwksURL: "https://auth.example/.well-known/jwks", issuer: "https://auth.example", audience: "client-1",
 			want: AccessTokenConfig{JWKSURL: "https://auth.example/.well-known/jwks", Issuer: "https://auth.example", Audience: "client-1"}},
 		{name: "oidc issuer discovery only", issuer: "https://auth.example", audience: "client-1",
 			want: AccessTokenConfig{Issuer: "https://auth.example", Audience: "client-1"}},
-		{name: "jwks only", jwksURL: "https://auth.example/.well-known/jwks.json", wantErr: true},
+		{name: "jwks only", jwksURL: "https://auth.example/.well-known/jwks", wantErr: true},
 		{name: "non-url issuer only", issuer: "echojoyauth", wantErr: true},
-		{name: "not http", jwksURL: "auth.example", issuer: "echojoyauth", wantErr: true},
+		{name: "non-url issuer with jwks", jwksURL: "https://auth.example/.well-known/jwks.json", issuer: "echojoyauth", wantErr: true},
+		{name: "jwks not http", jwksURL: "auth.example", issuer: "https://auth.example", wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			setRequiredEnv(t)
-			t.Setenv("ECHOJOY_AUTH_JWKS_URL", test.jwksURL)
-			t.Setenv("ECHOJOY_AUTH_ISSUER", test.issuer)
-			t.Setenv("ECHOJOY_AUTH_AUDIENCE", test.audience)
+			t.Setenv("AUTH_JWKS_URL", test.jwksURL)
+			t.Setenv("AUTH_ISSUER", test.issuer)
+			t.Setenv("AUTH_AUDIENCE", test.audience)
 
 			cfg, err := Load()
 			if test.wantErr {
