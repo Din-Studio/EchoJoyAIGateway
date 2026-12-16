@@ -209,10 +209,11 @@ func (handler *Handler) executeJevDecision(ctx context.Context, snapshot *state.
 	}
 	attemptNow := handler.now()
 	judgment := judgeUpstreamResult(result, attemptNow, health.DecisionContext{
-		ErrorRules:               selection.Group.ErrorRules,
-		DefaultRateLimitCooldown: fixedCooldown,
-		Method:                   http.MethodPost,
-		Operation:                execution.OperationDecisionsCreate,
+		ErrorRules:                selection.Group.ErrorRules,
+		DefaultRateLimitCooldown:  fixedCooldown,
+		HTTP429CredentialCooldown: selection.Group.HTTP429CredentialCooldown,
+		Method:                    http.MethodPost,
+		Operation:                 execution.OperationDecisionsCreate,
 	})
 	if result.DispatchState != execution.DispatchLocal && !result.ProviderErrorBeforeCommit &&
 		result.HasResponse() && result.StatusCode >= http.StatusOK && result.StatusCode < http.StatusMultipleChoices {
