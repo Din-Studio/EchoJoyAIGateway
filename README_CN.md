@@ -185,7 +185,7 @@ CLIProxyAPI、New API 和 GPT-Load API Key 渠道支持非流式 `POST /v1/alpha
 ### 内置渠道
 
 - **官方与云平台**：OpenAI、Anthropic、Gemini、xAI、Azure OpenAI、AWS Bedrock、Google Vertex AI
-- **常用模型服务**：DeepSeek、Moonshot AI、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（聊天）、Cohere（文本重排序）、OpenCode Go、OpenCode Zen、Modelflare
+- **常用模型服务**：DeepSeek、Moonshot AI、Kimi Code、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（聊天）、Cohere（文本重排序）、OpenCode Go、OpenCode Zen、Modelflare
 - **订阅渠道**：Codex、Claude、Antigravity、Grok、Muse Code、Devin
 - **自定义**：OpenAI Compatible（任意兼容中转）
 

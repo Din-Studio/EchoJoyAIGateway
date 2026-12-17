@@ -29,6 +29,7 @@ func TestRegistryHasStableBuiltInOrderAndSearch(t *testing.T) {
 		ID("google_vertex"),
 		DeepSeek,
 		MoonshotAI,
+		KimiCode,
 		SiliconFlow,
 		ZhipuAI,
 		Alibaba,
@@ -130,8 +131,8 @@ func TestRegistryExposesNonEmptyIconAndSearchTermsForEveryBuiltInChannel(t *test
 	// SearchTerms is the exact data Search() matches against; a hit on an
 	// alias that is not the channel ID, name, or description proves the two
 	// stay in sync after being folded into one field.
-	if got := descriptorIDs(registry.Search("kimi")); !reflect.DeepEqual(got, []ID{MoonshotAI}) {
-		t.Fatalf("Search(kimi) IDs = %v, want [%s]", got, MoonshotAI)
+	if got := descriptorIDs(registry.Search("kimi")); !reflect.DeepEqual(got, []ID{MoonshotAI, KimiCode}) {
+		t.Fatalf("Search(kimi) IDs = %v, want [%s %s]", got, MoonshotAI, KimiCode)
 	}
 	moonshot, ok := registry.Get(MoonshotAI)
 	if !ok || !reflect.DeepEqual(moonshot.SearchTerms, []string{"kimi", "moonshot"}) {
@@ -858,6 +859,7 @@ func TestEveryResponsesCreateChannelDeclaresStoreHandling(t *testing.T) {
 		GoogleVertex:     ResponsesStoreHandlingStateless,
 		DeepSeek:         ResponsesStoreHandlingStateless,
 		MoonshotAI:       ResponsesStoreHandlingStateless,
+		KimiCode:         ResponsesStoreHandlingStateless,
 		SiliconFlow:      ResponsesStoreHandlingStateless,
 		ZhipuAI:          ResponsesStoreHandlingStateless,
 		Alibaba:          ResponsesStoreHandlingStateless,

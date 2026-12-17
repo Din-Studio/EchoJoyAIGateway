@@ -23,6 +23,7 @@ func builtInModules() []spec.Module {
 		modules.GoogleVertex(),
 		modules.DeepSeek(),
 		modules.MoonshotAI(),
+		modules.KimiCode(),
 		modules.SiliconFlow(),
 		modules.ZhipuAI(),
 		modules.Alibaba(),

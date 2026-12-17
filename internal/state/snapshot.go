@@ -181,6 +181,7 @@ type GroupView struct {
 	Timeouts                  TimeoutConfig
 	HeaderRules               HeaderRules
 	BlacklistThreshold        int
+	HTTP429CredentialCooldown time.Duration
 	AffinityEnabled           bool
 	ResponsesWebsocketEnabled bool
 	EmptyResponseRetry        bool
@@ -412,10 +413,12 @@ func Compile(input CompileInput) (*ConfigSnapshot, error) {
 			return nil, fmt.Errorf("compile group %d channel: %w", group.ID, err)
 		}
 		descriptor, _ := input.ChannelRegistry.Get(group.ChannelID)
+		rateLimitPolicy, _ := input.ChannelRegistry.RateLimitPolicy(group.ChannelID)
 		view.ChannelID = group.ChannelID
 		view.Params = params.CanonicalJSON()
 		view.ResolvedTarget = cloneResolvedTarget(target)
 		view.ClientProtocols = append([]protocol.Protocol(nil), descriptor.ClientProtocols...)
+		view.HTTP429CredentialCooldown = rateLimitPolicy.HTTP429CredentialCooldown
 		if err := appendExecutionTargets(snapshot.ExecutionCandidates, input.ChannelRegistry, group); err != nil {
 			return nil, err
 		}
