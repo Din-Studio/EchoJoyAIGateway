@@ -49,6 +49,7 @@ func TestSDKDefaultBaseURLReportsOnlyUniqueSDKDefaults(t *testing.T) {
 		channel.GoogleVertex,
 		channel.OpenAICompatible,
 		channel.MoonshotAI,
+		channel.KimiCode,
 		channel.SiliconFlow,
 		channel.ZhipuAI,
 		channel.Alibaba,

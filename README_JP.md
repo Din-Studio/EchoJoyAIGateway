@@ -185,7 +185,7 @@ CLIProxyAPI、New API、GPT-Load の API Key チャネルは、非ストリー�
 ### 組み込みチャネル
 
 - **公式・クラウド**：OpenAI、Anthropic、Gemini、xAI、Azure OpenAI、AWS Bedrock、Google Vertex AI
-- **モデルサービス**：DeepSeek、Moonshot AI、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（チャット）、Cohere（テキストリランキング）、OpenCode Go、OpenCode Zen、Modelflare
+- **モデルサービス**：DeepSeek、Moonshot AI、Kimi Code、SiliconFlow、Zhipu AI、Alibaba、Volcengine、OpenRouter、Cline、Groq、Vercel AI Gateway、Jev、Cerebras、Mistral、Nebius、Parasail、Wafer、Hugging Face（チャット）、Cohere（テキストリランキング）、OpenCode Go、OpenCode Zen、Modelflare
 - **サブスクリプション**：Codex、Claude、Antigravity、Grok、Muse Code、Devin
 - **カスタム**：OpenAI Compatible（任意の互換中継）
 

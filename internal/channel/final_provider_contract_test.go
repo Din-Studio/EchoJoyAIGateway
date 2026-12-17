@@ -26,6 +26,7 @@ func TestFinalRegistryContainsOnlyApprovedChannels(t *testing.T) {
 		GoogleVertex,
 		DeepSeek,
 		MoonshotAI,
+		KimiCode,
 		SiliconFlow,
 		ZhipuAI,
 		Alibaba,

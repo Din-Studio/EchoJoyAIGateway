@@ -4,6 +4,7 @@ package spec
 
 import (
 	"encoding/json"
+	"time"
 
 	"gpt-load/internal/execution"
 	"gpt-load/internal/protocol"
@@ -32,6 +33,7 @@ const (
 	OpenAICompatible ID = "openai_compatible"
 	DeepSeek         ID = "deepseek"
 	MoonshotAI       ID = "moonshotai"
+	KimiCode         ID = "kimi_code"
 	SiliconFlow      ID = "siliconflow"
 	ZhipuAI          ID = "zhipuai"
 	Alibaba          ID = "alibaba"
@@ -292,6 +294,14 @@ func (u UpstreamRequestID) Empty() bool {
 	return len(u.PrimaryHeaders) == 0 && len(u.BodyPaths) == 0 && len(u.FallbackHeaders) == 0
 }
 
+// RateLimitPolicy declares channel-owned cooldown behavior when an upstream
+// returns rate-limit rejections (e.g. HTTP 429 on subscription-backed API-key channels).
+type RateLimitPolicy struct {
+	// HTTP429CredentialCooldown enforces credential-wide cooldown for at least
+	// this duration when upstream returns HTTP 429.
+	HTTP429CredentialCooldown time.Duration
+}
+
 // ExtensionID is a strongly typed code-owned extension binding.
 type ExtensionID string
 
@@ -394,6 +404,7 @@ type Definition struct {
 	Provider            ProviderBinding
 	ResponseScrub       ResponseScrub
 	UpstreamRequestID   UpstreamRequestID
+	RateLimitPolicy     RateLimitPolicy
 	Routes              []Route
 	Capabilities        CapabilityBindings
 }
