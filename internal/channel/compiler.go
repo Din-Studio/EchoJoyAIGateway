@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
 	"unicode"
 
 	"golang.org/x/net/http/httpguts"
@@ -170,7 +169,7 @@ func compileModule(source spec.Definition, extensions compiledExtensions) (defin
 	if err != nil {
 		return definition{}, err
 	}
-	rateLimitPolicy, err := compileRateLimitPolicy(id, source.RateLimitPolicy)
+	rateLimitPolicy, err := compileRateLimitPolicy(id, source.RateLimitPolicy, source.Capabilities)
 	if err != nil {
 		return definition{}, err
 	}
@@ -297,7 +296,7 @@ func validateConnection(source spec.Definition) error {
 			return fmt.Errorf("channel %q has invalid API key connection", id)
 		}
 		if source.Capabilities.SubscriptionDriver != "" || source.Capabilities.ModelDiscovery != "" ||
-			source.Capabilities.QuotaObservation != "" || source.Capabilities.ResetCreditAction != "" {
+			source.Capabilities.ResetCreditAction != "" {
 			return fmt.Errorf("channel %q binds subscription capabilities to an API key connection", id)
 		}
 	case spec.ConnectionSubscription:
@@ -688,15 +687,29 @@ func cloneUpstreamRequestID(source spec.UpstreamRequestID) spec.UpstreamRequestI
 }
 
 // maxHTTP429CredentialCooldown stays within the 30-day Redis credential health TTL.
-const maxHTTP429CredentialCooldown = 30 * 24 * time.Hour
+const maxHTTP429CredentialCooldown = spec.MaxHTTP429CredentialCooldown
 
-func compileRateLimitPolicy(channelID string, source spec.RateLimitPolicy) (spec.RateLimitPolicy, error) {
+func compileRateLimitPolicy(channelID string, source spec.RateLimitPolicy, capabilities spec.CapabilityBindings) (spec.RateLimitPolicy, error) {
 	if source.HTTP429CredentialCooldown < 0 || source.HTTP429CredentialCooldown > maxHTTP429CredentialCooldown {
 		return spec.RateLimitPolicy{}, fmt.Errorf(
 			"channel %q has invalid HTTP 429 credential cooldown %s",
 			channelID,
 			source.HTTP429CredentialCooldown,
 		)
+	}
+	if source.CalibrateCooldownWithObservation {
+		if source.HTTP429CredentialCooldown <= 0 {
+			return spec.RateLimitPolicy{}, fmt.Errorf(
+				"channel %q enables cooldown calibration without HTTP 429 credential cooldown",
+				channelID,
+			)
+		}
+		if capabilities.QuotaObservation == "" {
+			return spec.RateLimitPolicy{}, fmt.Errorf(
+				"channel %q enables cooldown calibration without quota observation capability",
+				channelID,
+			)
+		}
 	}
 	return source, nil
 }

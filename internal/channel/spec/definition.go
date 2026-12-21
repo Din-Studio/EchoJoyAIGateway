@@ -294,12 +294,19 @@ func (u UpstreamRequestID) Empty() bool {
 	return len(u.PrimaryHeaders) == 0 && len(u.BodyPaths) == 0 && len(u.FallbackHeaders) == 0
 }
 
+// MaxHTTP429CredentialCooldown stays within the 30-day Redis credential health TTL.
+const MaxHTTP429CredentialCooldown = 30 * 24 * time.Hour
+
 // RateLimitPolicy declares channel-owned cooldown behavior when an upstream
 // returns rate-limit rejections (e.g. HTTP 429 on subscription-backed API-key channels).
 type RateLimitPolicy struct {
 	// HTTP429CredentialCooldown enforces credential-wide cooldown for at least
 	// this duration when upstream returns HTTP 429.
 	HTTP429CredentialCooldown time.Duration
+	// CalibrateCooldownWithObservation triggers an asynchronous quota
+	// observation after HTTP 429 credential cooldown so authoritative upstream
+	// reset times can replace the fallback cooldown deadline.
+	CalibrateCooldownWithObservation bool
 }
 
 // ExtensionID is a strongly typed code-owned extension binding.

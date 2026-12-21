@@ -116,6 +116,8 @@ export const zhCN = {
   quotaLabels: {
     session: '会话额度',
     weekly: '每周额度',
+    monthly_total: '月度总额度',
+    monthly_code: '月度代码额度',
     extra_usage: '额外用量',
     included_usage: '包含用量',
     pay_as_you_go: '按量付费',
@@ -267,6 +269,8 @@ export const enUS: typeof zhCN = {
   quotaLabels: {
     session: 'Session',
     weekly: 'Weekly',
+    monthly_total: 'Monthly total',
+    monthly_code: 'Monthly code',
     extra_usage: 'Extra usage',
     included_usage: 'Included usage',
     pay_as_you_go: 'Pay as you go',
@@ -422,6 +426,8 @@ export const jaJP: typeof zhCN = {
   quotaLabels: {
     session: 'セッション',
     weekly: '週間',
+    monthly_total: '月間合計',
+    monthly_code: '月間コード',
     extra_usage: '追加使用量',
     included_usage: '含まれる使用量',
     pay_as_you_go: '従量課金',

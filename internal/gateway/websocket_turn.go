@@ -693,14 +693,16 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
 		if value := upstreamid.ResolveHeaders(idRule, result.Header, credential.secrets...); value != "" {
 			result.UpstreamRequestID = recorder.redactor.String(value, credential.secrets...)
 		}
-		decision := judgeUpstreamResult(result, h.now(), health.DecisionContext{ErrorRules: selection.Group.ErrorRules, DefaultRateLimitCooldown: fixedCooldown, HTTP429CredentialCooldown: selection.Group.HTTP429CredentialCooldown, CredentialRefreshable: selection.Group.ConnectionType == "subscription", Method: http.MethodPost, Operation: execution.OperationResponsesCreate})
+		attemptNow := h.now()
+		decision := judgeUpstreamResult(result, attemptNow, health.DecisionContext{ErrorRules: selection.Group.ErrorRules, DefaultRateLimitCooldown: fixedCooldown, HTTP429CredentialCooldown: selection.Group.HTTP429CredentialCooldown, CredentialRefreshable: selection.Group.ConnectionType == "subscription", Method: http.MethodPost, Operation: execution.OperationResponsesCreate})
 		var index int
 		if result.Stream.EndReason == StreamEndNone {
 			index = recorder.recordAttempt(selection, credential.secrets, result, decision, started, recorder.now())
 		} else {
 			index = recorder.recordStreamAttempt(selection, credential.secrets, result, decision, started, recorder.now())
 		}
-		h.applyGroupDecisionEffect(selection.Group, ref, 0, decision, result.StatusCode, h.now(), input.UpstreamModelID)
+		h.applyGroupDecisionEffect(selection.Group, ref, 0, decision, result.StatusCode, attemptNow, input.UpstreamModelID)
+		h.maybeCalibrateQuotaCooldown(selection.Group, ref, decision, result, attemptNow)
 		if decision.Effect == health.EffectSkipGroup {
 			iterator.SkipGroup(selection.GroupID)
 		}

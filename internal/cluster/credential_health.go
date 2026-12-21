@@ -104,6 +104,17 @@ func (health *CredentialHealth) CooldownQuota(ctx context.Context, ref state.Cre
 	}})
 }
 
+// CalibrateQuotaCooldown replaces an active account-wide quota cooldown with an
+// authoritative upstream reset deadline while generation and rejection-time guards hold.
+func (health *CredentialHealth) CalibrateQuotaCooldown(ctx context.Context, ref state.CredentialRef, until, observedAt time.Time) (state.SharedHealthResult, error) {
+	if until.IsZero() || observedAt.IsZero() {
+		return state.SharedHealthResult{}, nil
+	}
+	return health.apply(ctx, ref, healthOp{"calibrate_quota_cooldown", []string{
+		formatHealthMS(until), formatHealthMS(observedAt), strconv.FormatUint(ref.QuotaCooldownGeneration, 10),
+	}})
+}
+
 // RestoreObservedQuota atomically checks the rejection time and recovery generation.
 func (health *CredentialHealth) RestoreObservedQuota(ctx context.Context, ref state.CredentialRef, observedAtMS int64) (state.SharedHealthResult, error) {
 	if observedAtMS <= 0 {

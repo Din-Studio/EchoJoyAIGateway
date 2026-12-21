@@ -2,6 +2,7 @@ package redact
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -192,5 +193,99 @@ func TestRedactorBytesDoesNotAliasInput(t *testing.T) {
 	}
 	if string(input) != `{"token":"custom-secret"}` {
 		t.Fatalf("Bytes() mutated input: %q", input)
+	}
+}
+
+func TestRedactorPreservesCompactJSONAfterURLQuery(t *testing.T) {
+	input := `{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota","type":"exceeded_current_quota_error"}}`
+	got := New().String(input)
+	if !json.Valid([]byte(got)) {
+		t.Fatalf("redacted JSON is invalid: %s", got)
+	}
+	if strings.Contains(got, "tab=quota") {
+		t.Fatalf("query parameter was not redacted: %s", got)
+	}
+	if !strings.Contains(got, `https://www.kimi.com/settings/subscription?[REDACTED]`) {
+		t.Fatalf("expected redacted URL placeholder: %s", got)
+	}
+	if !strings.Contains(got, `"type":"exceeded_current_quota_error"`) {
+		t.Fatalf("redactor truncated error.type field: %s", got)
+	}
+}
+
+func TestRedactorURLQueryDoesNotLeakAcrossSemicolonOrComma(t *testing.T) {
+	redactor := New()
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "semicolon query param",
+			input: `upstream failed at https://api.example/v1/chat?model=foo;api_key=custom-secret-value`,
+		},
+		{
+			name:  "aws sigv4 signed headers",
+			input: `GET https://s3.example/obj?X-Amz-SignedHeaders=host;x-amz-date&X-Amz-Security-Token=custom-secret-value&X-Amz-Signature=deadbeef`,
+		},
+		{
+			name:  "comma in scope before secret code",
+			input: `redirect https://auth.example/cb?scope=openid,email&code=custom-secret-value`,
+		},
+		{
+			name:  "semicolon bare param",
+			input: `foo=bar;api_key=custom-secret-value`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactor.String(tc.input)
+			if strings.Contains(got, "custom-secret-value") || strings.Contains(got, "deadbeef") {
+				t.Fatalf("String() leaked secret: %q", got)
+			}
+			if !strings.Contains(got, Placeholder) {
+				t.Fatalf("String() missing placeholder: %q", got)
+			}
+		})
+	}
+}
+
+func TestRedactorURLQueryIsIdempotentAcrossRepeatedCalls(t *testing.T) {
+	redactor := New()
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "kimi compact JSON URL",
+			input: `{"error":{"message":"upgrade: https://www.kimi.com/settings/subscription?tab=quota","type":"exceeded_current_quota_error"}}`,
+			want:  `{"error":{"message":"upgrade: https://www.kimi.com/settings/subscription?[REDACTED]","type":"exceeded_current_quota_error"}}`,
+		},
+		{
+			name:  "bracketed URL",
+			input: `see [https://example.com/path?token=secret-value]`,
+			want:  `see [https://example.com/path?[REDACTED]]`,
+		},
+		{
+			name:  "already redacted plus trailing query",
+			input: `url https://example.com/path?[REDACTED]&token=secret-value`,
+			want:  `url https://example.com/path?[REDACTED]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			once := redactor.String(tc.input)
+			if once != tc.want {
+				t.Fatalf("first pass = %q, want %q", once, tc.want)
+			}
+			twice := redactor.String(once)
+			if twice != tc.want {
+				t.Fatalf("second pass = %q, want %q", twice, tc.want)
+			}
+			thrice := redactor.String(twice)
+			if thrice != tc.want {
+				t.Fatalf("third pass = %q, want %q", thrice, tc.want)
+			}
+		})
 	}
 }
