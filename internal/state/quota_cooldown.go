@@ -40,6 +40,34 @@ func (r *CredentialRegistry) SetQuotaCooldown(ref CredentialRef, model string, u
 	return true, true
 }
 
+// CalibrateQuotaCooldown replaces an active account-wide quota cooldown with an
+// authoritative upstream reset deadline (allowing both shortening and extending),
+// while rejecting stale observations after a newer rejection or recovery.
+func (r *CredentialRegistry) CalibrateQuotaCooldown(ref CredentialRef, until, observedAt time.Time) (bool, bool) {
+	if until.IsZero() || observedAt.IsZero() {
+		return false, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.entryLocked(ref.ID)
+	if !ok || entry.GroupID != ref.GroupID || entry.IdentityGeneration != ref.IdentityGeneration ||
+		entry.QuotaCooldownGeneration != ref.QuotaCooldownGeneration {
+		return false, false
+	}
+	observedMS := observedAt.UnixMilli()
+	rejectedMS := entry.lastQuotaRejectedAt.UnixMilli()
+	currentMS := entry.QuotaCooldownUntil.UnixMilli()
+	if entry.QuotaCooldownUntil.IsZero() || observedMS < rejectedMS || currentMS <= observedMS {
+		return false, false
+	}
+	if entry.QuotaCooldownUntil.Equal(until) {
+		return true, false
+	}
+	entry.QuotaCooldownUntil = until
+	r.scheduling.SyncCredential(runtimeView(entry))
+	return true, true
+}
+
 // RestoreObservedQuotaCooldowns 仅在额度样本严格晚于最近拒绝时恢复两级冷却。
 func (r *CredentialRegistry) RestoreObservedQuotaCooldowns(credentialID uint, observedAtMS int64) bool {
 	if observedAtMS <= 0 {

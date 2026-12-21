@@ -50,6 +50,10 @@ type SharedCredentialHealthStore interface {
 	CooldownModel(ctx context.Context, ref CredentialRef, model string, until, now time.Time) (SharedHealthResult, error)
 	// CooldownQuota records a built-in quota rejection; an empty model is account-wide.
 	CooldownQuota(ctx context.Context, ref CredentialRef, model string, until, now time.Time) (SharedHealthResult, error)
+	// CalibrateQuotaCooldown replaces an active account-wide quota cooldown with
+	// an authoritative upstream reset deadline (shorter or longer) while ref's
+	// quota generation remains current and observedAt is not older than the last rejection.
+	CalibrateQuotaCooldown(ctx context.Context, ref CredentialRef, until, observedAt time.Time) (SharedHealthResult, error)
 	// RestoreObservedQuota clears only quota cooldowns older than the sample,
 	// while ref's quota generation remains current.
 	RestoreObservedQuota(ctx context.Context, ref CredentialRef, observedAtMS int64) (SharedHealthResult, error)

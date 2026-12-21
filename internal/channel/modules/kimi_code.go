@@ -8,6 +8,10 @@ import (
 	"gpt-load/internal/protocol"
 )
 
+const (
+	KimiCodeQuotaObservation spec.UtilityID = "kimi_code_quota"
+)
+
 func KimiCode() spec.Module {
 	return spec.Module{
 		Definition: spec.Definition{
@@ -36,7 +40,11 @@ func KimiCode() spec.Module {
 				FixedBaseURL:      "https://api.kimi.com/coding/v1",
 			},
 			RateLimitPolicy: spec.RateLimitPolicy{
-				HTTP429CredentialCooldown: 5 * time.Hour,
+				HTTP429CredentialCooldown:        5 * time.Hour,
+				CalibrateCooldownWithObservation: true,
+			},
+			Capabilities: spec.CapabilityBindings{
+				QuotaObservation: KimiCodeQuotaObservation,
 			},
 			Routes: []spec.Route{
 				spec.NewRoute(protocol.OpenAICompletions, execution.OperationChatCompletion, execution.RouteNative),

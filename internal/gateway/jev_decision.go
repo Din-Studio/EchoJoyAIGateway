@@ -228,6 +228,7 @@ func (handler *Handler) executeJevDecision(ctx context.Context, snapshot *state.
 		attemptNow,
 		optionalModelValue(selection.UpstreamModelID),
 	)
+	handler.maybeCalibrateQuotaCooldown(selection.Group, ref, judgment, result, attemptNow)
 
 	if decision.Called && result.HasResponse() {
 		var metadata struct {

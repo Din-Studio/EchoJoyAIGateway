@@ -174,6 +174,7 @@ type GroupView struct {
 	HeaderRules               HeaderRules
 	BlacklistThreshold        int
 	HTTP429CredentialCooldown time.Duration
+	CalibrateHTTP429Cooldown  bool
 	AffinityEnabled           bool
 	ResponsesWebsocketEnabled bool
 	EmptyResponseRetry        bool
@@ -409,6 +410,7 @@ func Compile(input CompileInput) (*ConfigSnapshot, error) {
 		view.ResolvedTarget = cloneResolvedTarget(target)
 		view.ClientProtocols = append([]protocol.Protocol(nil), descriptor.ClientProtocols...)
 		view.HTTP429CredentialCooldown = rateLimitPolicy.HTTP429CredentialCooldown
+		view.CalibrateHTTP429Cooldown = rateLimitPolicy.CalibrateCooldownWithObservation
 		if err := appendExecutionTargets(snapshot.ExecutionCandidates, input.ChannelRegistry, group); err != nil {
 			return nil, err
 		}
