@@ -1,0 +1,95 @@
+# Production cluster (AWS Ningxia xlqy-prod) values for EchoJoy AI Gateway
+replicaCount: 2
+
+image:
+  repository: docker.echojoy.cn/echojoy-gateway/ai-gateway
+  # Overridden by deploy-prod.sh (--tag / git short SHA)
+  tag: "2.0.0"
+  pullPolicy: IfNotPresent
+
+# Requires docker-registry secret `regcred-echojoy` in namespace `gateway-prod`
+imagePullSecrets:
+  - name: regcred-echojoy
+
+automountServiceAccountToken: false
+
+# Mounts CNPG PostgreSQL CA bundle read-only at /pg
+pgCA: "pg-ca"
+
+topologySpread:
+  enabled: true
+  maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: DoNotSchedule
+
+nodeSelector:
+  xlqy.io/pool: application
+
+config:
+  logLevel: "info"
+  logFormat: "json"
+  redisAddrs: "shard-0.redis-ai-prod.svc.cluster.local:6379,shard-1.redis-ai-prod.svc.cluster.local:6379,shard-2.redis-ai-prod.svc.cluster.local:6379,shard-3.redis-ai-prod.svc.cluster.local:6379,shard-4.redis-ai-prod.svc.cluster.local:6379,shard-5.redis-ai-prod.svc.cluster.local:6379"
+  redisKeyPrefix: "gl"
+  lingyingBillingBaseUrl: "http://lingying-gateway"
+  lingyingUsageDeliveryBatchSize: "100"
+  # Casdoor OIDC access token verification (renamed from ECHOJOY_AUTH_* in dc50cbe4)
+  authIssuer: "https://auth.echojoy.cn"
+  authJwksUrl: "https://auth.echojoy.cn/.well-known/jwks"
+  authAudience: "8f284754d9969026ba4b"
+
+secret:
+  existingSecret: "ai-gateway-secrets"
+  create: false
+
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: public
+      namespace: prod-edge
+      sectionName: https
+  hostnames:
+    - aigw-admin.echojoy.cn
+  timeouts: null
+  listenerRuleConfigName: "ai-admin-source"
+  adminPaths:
+    - "^/(|login|import|groups|access-keys|monitor|models|proxies|settings|favicon[.]svg|theme-bootstrap[.]js)$"
+    - "^/(api|assets|groups|monitor)/.*$"
+  allowedSourceCIDRs:
+    - "117.173.87.148/32"
+    - "117.173.87.174/32"
+    - "117.175.169.96/32"
+
+gatewayRoutes:
+  enabled: true
+  parentRefs:
+    - name: public
+      namespace: prod-edge
+      sectionName: https
+  hostnames:
+    - lingying-gateway.echojoy.cn
+  timeouts: null
+
+awsTargetGroup:
+  enabled: true
+  targetType: "ip"
+  healthCheckPath: "/health"
+
+privateService:
+  enabled: true
+  name: "ai-private"
+  externalTrafficPolicy: "Cluster"
+  nodePort: 32301
+  networkPolicy:
+    enabled: true
+    name: "ai-internal-alb"
+    allowedCIDRs:
+      # NodePort may SNAT traffic on the receiving worker.
+      - "10.30.19.93/32"
+      - "10.30.20.159/32"
+      - "10.30.25.145/32"
+      - "172.31.12.19/32"
+      - "172.31.35.55/32"
+      - "172.31.30.204/32"
+
+redis:
+  enabled: false

@@ -1,4 +1,9 @@
 {{- if .Values.httpRoute.enabled }}
+{{- $hasAdminPaths := gt (len (.Values.httpRoute.adminPaths | default list)) 0 }}
+{{- $hasAllowlist := gt (len (.Values.httpRoute.allowedSourceCIDRs | default list)) 0 }}
+{{- if ne $hasAdminPaths $hasAllowlist }}
+{{- fail "httpRoute.adminPaths and httpRoute.allowedSourceCIDRs must be set together" }}
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -11,6 +16,32 @@ spec:
   hostnames:
     {{- toYaml .Values.httpRoute.hostnames | nindent 4 }}
   rules:
+    {{- if $hasAdminPaths }}
+    {{- range $path := .Values.httpRoute.adminPaths }}
+    - matches:
+        - path:
+            type: RegularExpression
+            value: {{ $path | quote }}
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.k8s.aws
+            kind: ListenerRuleConfiguration
+            name: {{ $.Values.httpRoute.listenerRuleConfigName | default "ai-admin-source" }}
+      {{- if $.Values.httpRoute.timeouts }}
+      timeouts:
+        {{- with $.Values.httpRoute.timeouts.request }}
+        request: {{ . | quote }}
+        {{- end }}
+        {{- with $.Values.httpRoute.timeouts.backendRequest }}
+        backendRequest: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      backendRefs:
+        - name: {{ include "ai-gateway.fullname" $ }}
+          port: {{ $.Values.service.port }}
+    {{- end }}
+    {{- else }}
     - matches:
         - path:
             type: PathPrefix
@@ -27,6 +58,21 @@ spec:
       backendRefs:
         - name: {{ include "ai-gateway.fullname" . }}
           port: {{ .Values.service.port }}
+    {{- end }}
+{{- if $hasAllowlist }}
+---
+apiVersion: gateway.k8s.aws/v1
+kind: ListenerRuleConfiguration
+metadata:
+  name: {{ .Values.httpRoute.listenerRuleConfigName | default "ai-admin-source" }}
+  labels:
+    {{- include "ai-gateway.labels" . | nindent 4 }}
+spec:
+  conditions:
+    - field: source-ip
+      sourceIPConfig:
+        values: {{ .Values.httpRoute.allowedSourceCIDRs | toJson }}
+{{- end }}
 {{- end }}
 {{- if .Values.gatewayRoutes.enabled }}
 ---

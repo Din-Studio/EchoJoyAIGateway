@@ -14,6 +14,18 @@ fullnameOverride: ""
 podAnnotations: {}
 podLabels: {}
 
+automountServiceAccountToken: false
+
+# Optional ConfigMap name containing PostgreSQL CA certificates (mounted read-only at /pg)
+pgCA: ""
+
+# Cross-zone pod spreading (enable for multi-replica production deployments)
+topologySpread:
+  enabled: false
+  maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: DoNotSchedule
+
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001
@@ -75,6 +87,8 @@ config:
   authIssuer: ""
   authJwksUrl: ""
   authAudience: ""
+  # Optional fallback User-Agent sent to upstream providers when the client omits one
+  upstreamUserAgentFallback: ""
   # Extra key-value pairs appended to ConfigMap
   extra: {}
 
@@ -120,6 +134,10 @@ httpRoute:
     # 0s disables Envoy Gateway request timeout for long-running LLM SSE streams
     request: "0s"
     backendRequest: "0s"
+  # Optional AWS Load Balancer Controller Gateway API admin restrictions (must be set together)
+  listenerRuleConfigName: "ai-admin-source"
+  adminPaths: []
+  allowedSourceCIDRs: []
 
 # Data-plane path takeover on the shared Lingying gateway hostname (matches production ALB rules)
 gatewayRoutes:
@@ -154,6 +172,23 @@ redis:
     enabled: true
     storageClassName: local-path
     size: 5Gi
+
+# AWS Load Balancer Controller Gateway API TargetGroupConfiguration (IP target mode + /health check)
+awsTargetGroup:
+  enabled: false
+  targetType: "ip"
+  healthCheckPath: "/health"
+
+# Optional private NodePort Service & NetworkPolicy for internal ALB control-plane access
+privateService:
+  enabled: false
+  name: "ai-private"
+  externalTrafficPolicy: "Cluster"
+  nodePort: null
+  networkPolicy:
+    enabled: false
+    name: "ai-internal-alb"
+    allowedCIDRs: []
 
 nodeSelector: {}
 tolerations: []

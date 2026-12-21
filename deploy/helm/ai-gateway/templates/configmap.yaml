@@ -41,6 +41,9 @@ data:
   {{- if .Values.config.authAudience }}
   AUTH_AUDIENCE: {{ .Values.config.authAudience | quote }}
   {{- end }}
+  {{- if .Values.config.upstreamUserAgentFallback }}
+  UPSTREAM_USER_AGENT_FALLBACK: {{ .Values.config.upstreamUserAgentFallback | quote }}
+  {{- end }}
   {{- range $k, $v := .Values.config.extra }}
   {{ $k }}: {{ $v | quote }}
   {{- end }}

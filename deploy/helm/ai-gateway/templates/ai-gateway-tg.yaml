@@ -1,0 +1,17 @@
+{{- if .Values.awsTargetGroup.enabled }}
+apiVersion: gateway.k8s.aws/v1
+kind: TargetGroupConfiguration
+metadata:
+  name: {{ include "ai-gateway.fullname" . }}
+  labels:
+    {{- include "ai-gateway.labels" . | nindent 4 }}
+spec:
+  targetReference:
+    group: ""
+    kind: Service
+    name: {{ include "ai-gateway.fullname" . }}
+  defaultConfiguration:
+    targetType: {{ .Values.awsTargetGroup.targetType | default "ip" }}
+    healthCheckConfig:
+      healthCheckPath: {{ .Values.awsTargetGroup.healthCheckPath | default "/health" }}
+{{- end }}
