@@ -70,7 +70,7 @@ var replacements = []replacement{
 		value:   Placeholder,
 	},
 	{
-		pattern: regexp.MustCompile(`(?i)(https?://[^\s?#"'` + "`" + `<>)\]}]+)\?[^\s#"'` + "`" + `<>)\]}]*`),
+		pattern: regexp.MustCompile(`(?i)(https?://[^\s?#"'` + "`" + `<>)\]}]+)\?(?:\[REDACTED\]|[^\s#"'` + "`" + `<>)\]}])*`),
 		value:   `${1}?` + Placeholder,
 	},
 }

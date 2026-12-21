@@ -248,3 +248,44 @@ func TestRedactorURLQueryDoesNotLeakAcrossSemicolonOrComma(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactorURLQueryIsIdempotentAcrossRepeatedCalls(t *testing.T) {
+	redactor := New()
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "kimi compact JSON URL",
+			input: `{"error":{"message":"upgrade: https://www.kimi.com/settings/subscription?tab=quota","type":"exceeded_current_quota_error"}}`,
+			want:  `{"error":{"message":"upgrade: https://www.kimi.com/settings/subscription?[REDACTED]","type":"exceeded_current_quota_error"}}`,
+		},
+		{
+			name:  "bracketed URL",
+			input: `see [https://example.com/path?token=secret-value]`,
+			want:  `see [https://example.com/path?[REDACTED]]`,
+		},
+		{
+			name:  "already redacted plus trailing query",
+			input: `url https://example.com/path?[REDACTED]&token=secret-value`,
+			want:  `url https://example.com/path?[REDACTED]`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			once := redactor.String(tc.input)
+			if once != tc.want {
+				t.Fatalf("first pass = %q, want %q", once, tc.want)
+			}
+			twice := redactor.String(once)
+			if twice != tc.want {
+				t.Fatalf("second pass = %q, want %q", twice, tc.want)
+			}
+			thrice := redactor.String(twice)
+			if thrice != tc.want {
+				t.Fatalf("third pass = %q, want %q", thrice, tc.want)
+			}
+		})
+	}
+}
