@@ -90,6 +90,7 @@ func completeTestRuntimeImplementations() ([]Driver, []ModelDiscovery, []QuotaOb
 		testObservation{id: modules.CodexQuotaObservation},
 		testObservation{id: modules.ClaudeQuotaObservation},
 		testObservation{id: modules.AntigravityQuotaObservation},
+		testObservation{id: modules.KimiCodeQuotaObservation},
 	}, []ResetCreditAction{
 		testResetCredit{id: modules.CodexResetCreditAction},
 		testResetCredit{id: modules.ClaudeResetCreditAction},

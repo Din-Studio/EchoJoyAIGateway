@@ -86,6 +86,19 @@ func TestCompilerRejectsSubscriptionCapabilityOnAPIKeyChannel(t *testing.T) {
 	}
 }
 
+func TestCompilerAllowsQuotaObservationOnAPIKeyChannel(t *testing.T) {
+	t.Parallel()
+
+	kimi := findModule(t, builtInModules(), KimiCode)
+	definitions, err := compileBuiltInModules([]spec.Module{kimi})
+	if err != nil {
+		t.Fatalf("compileBuiltInModules(kimi_code) error = %v", err)
+	}
+	if !definitions[0].descriptor.Capabilities.QuotaObservation {
+		t.Fatal("KimiCode descriptor did not project QuotaObservation capability")
+	}
+}
+
 func TestCompilerRejectsOpenAIResponsesModelListRoute(t *testing.T) {
 	t.Parallel()
 

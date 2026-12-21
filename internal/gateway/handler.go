@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -155,6 +156,9 @@ type Handler struct {
 	responseBindings    ResponseBindingStore
 	concurrency         ConcurrencyLimiter
 	invalidLineage      InvalidLineageStore
+	quotaCalibrator     QuotaCooldownCalibrator
+	calibrationSlots    chan struct{}
+	calibrationWG       sync.WaitGroup
 	websocketLimits     websocketLimits
 	websocketBudget     websocketBudget
 }
@@ -232,6 +236,7 @@ func NewHandler(
 		concurrency:      shared.Concurrency,
 		guardrails:       shared.GuardrailEvidence,
 		invalidLineage:   shared.InvalidLineage,
+		calibrationSlots: make(chan struct{}, maxConcurrentQuotaCalibrations),
 		websocketLimits:  defaultWebsocketLimits(),
 		newRequestID:     newRequestID,
 		requestNow:       time.Now,
@@ -1706,6 +1711,7 @@ func (handler *Handler) executeAttempts(
 				attemptNow,
 				optionalModelValue(selection.UpstreamModelID),
 			)
+			handler.maybeCalibrateQuotaCooldown(selection.Group, ref, decision, result, attemptNow)
 			if stream && result.Stream.EndReason == StreamEndCleanEOF {
 				handler.recordCredentialSuccess(ref, attemptNow)
 				if originalMetadata.PreviousResponseID == "" {
@@ -1728,6 +1734,7 @@ func (handler *Handler) executeAttempts(
 			}
 			if decision.Effect == health.EffectCooldownModel || decision.Effect == health.EffectCooldownCredential {
 				handler.applyGroupDecisionEffect(selection.Group, ref, 0, decision, result.StatusCode, attemptNow, optionalModelValue(selection.UpstreamModelID))
+				handler.maybeCalibrateQuotaCooldown(selection.Group, ref, decision, result, attemptNow)
 			}
 			return
 		}
@@ -1750,6 +1757,7 @@ func (handler *Handler) executeAttempts(
 			attemptNow,
 			optionalModelValue(selection.UpstreamModelID),
 		)
+		handler.maybeCalibrateQuotaCooldown(selection.Group, ref, decision, result, attemptNow)
 		if decision.Retry == health.RetryRefreshCredential &&
 			!authRefreshReplayUsed && forwardAttempts < forwardAttemptLimit {
 			refreshRetry = &credentialRefreshRetry{selection: selection, ref: ref}

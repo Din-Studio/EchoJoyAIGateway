@@ -27,6 +27,12 @@ func TestKimiCodePresetMatchesContractAndMoonshotRoutes(t *testing.T) {
 	if descriptor.Partner != nil {
 		t.Fatalf("KimiCode must not declare partner metadata: %#v", descriptor.Partner)
 	}
+	if !descriptor.Capabilities.QuotaObservation {
+		t.Fatalf("KimiCode descriptor.Capabilities.QuotaObservation = false, want true")
+	}
+	if bindings, ok := registry.CapabilityBindings(KimiCode); !ok || bindings.QuotaObservation != "kimi_code_quota" {
+		t.Fatalf("CapabilityBindings(kimi_code) = %+v, %t; want kimi_code_quota", bindings, ok)
+	}
 	if descriptor.Connection.Type != string(spec.ConnectionAPIKey) ||
 		descriptor.Connection.CredentialInput != "entries" ||
 		len(descriptor.Connection.AuthorizationMethods) != 0 {
@@ -99,8 +105,8 @@ func TestRegistryRateLimitPolicyAndCompilerValidation(t *testing.T) {
 
 	registry := NewRegistry()
 	kimiPolicy, ok := registry.RateLimitPolicy(KimiCode)
-	if !ok || kimiPolicy.HTTP429CredentialCooldown != 5*time.Hour {
-		t.Fatalf("RateLimitPolicy(kimi_code) = %+v, %t; want 5h, true", kimiPolicy, ok)
+	if !ok || kimiPolicy.HTTP429CredentialCooldown != 5*time.Hour || !kimiPolicy.CalibrateCooldownWithObservation {
+		t.Fatalf("RateLimitPolicy(kimi_code) = %+v, %t; want 5h with calibration, true", kimiPolicy, ok)
 	}
 	moonshotPolicy, ok := registry.RateLimitPolicy(MoonshotAI)
 	if !ok || moonshotPolicy != (spec.RateLimitPolicy{}) {
@@ -124,14 +130,31 @@ func TestRegistryRateLimitPolicyAndCompilerValidation(t *testing.T) {
 	}
 
 	for _, valid := range []time.Duration{0, 5 * time.Hour, maxHTTP429CredentialCooldown} {
-		got, err := compileRateLimitPolicy("test", spec.RateLimitPolicy{HTTP429CredentialCooldown: valid})
+		got, err := compileRateLimitPolicy("test", spec.RateLimitPolicy{HTTP429CredentialCooldown: valid}, spec.CapabilityBindings{})
 		if err != nil || got.HTTP429CredentialCooldown != valid {
 			t.Fatalf("compileRateLimitPolicy(%s) = %+v, %v", valid, got, err)
 		}
 	}
 	for _, invalid := range []time.Duration{-time.Second, maxHTTP429CredentialCooldown + time.Second} {
-		if _, err := compileRateLimitPolicy("test", spec.RateLimitPolicy{HTTP429CredentialCooldown: invalid}); err == nil {
+		if _, err := compileRateLimitPolicy("test", spec.RateLimitPolicy{HTTP429CredentialCooldown: invalid}, spec.CapabilityBindings{}); err == nil {
 			t.Fatalf("compileRateLimitPolicy(%s) unexpectedly succeeded", invalid)
 		}
+	}
+	if _, err := compileRateLimitPolicy("test", spec.RateLimitPolicy{
+		HTTP429CredentialCooldown:        5 * time.Hour,
+		CalibrateCooldownWithObservation: true,
+	}, spec.CapabilityBindings{QuotaObservation: "test_quota"}); err != nil {
+		t.Fatalf("compileRateLimitPolicy(calibration with observation) error = %v", err)
+	}
+	if _, err := compileRateLimitPolicy("test", spec.RateLimitPolicy{
+		HTTP429CredentialCooldown:        5 * time.Hour,
+		CalibrateCooldownWithObservation: true,
+	}, spec.CapabilityBindings{}); err == nil {
+		t.Fatal("compileRateLimitPolicy(calibration without observation) unexpectedly succeeded")
+	}
+	if _, err := compileRateLimitPolicy("test", spec.RateLimitPolicy{
+		CalibrateCooldownWithObservation: true,
+	}, spec.CapabilityBindings{QuotaObservation: "test_quota"}); err == nil {
+		t.Fatal("compileRateLimitPolicy(calibration without cooldown) unexpectedly succeeded")
 	}
 }

@@ -56,6 +56,12 @@ func TestRuntimeCompilesAllSubscriptionProviderCapabilities(t *testing.T) {
 	if _, ok := runtime.Driver(channel.OpenAI); ok {
 		t.Fatal("Driver(openai) unexpectedly resolved")
 	}
+	if _, ok := runtime.Driver(channel.KimiCode); ok {
+		t.Fatal("Driver(kimi_code) unexpectedly resolved")
+	}
+	if observation, ok := runtime.QuotaObservation(channel.KimiCode); !ok || observation.ID() != modules.KimiCodeQuotaObservation {
+		t.Fatalf("QuotaObservation(kimi_code) = %#v/%t", observation, ok)
+	}
 	if device, ok := runtime.DeviceAuthorization(channel.Grok); !ok || device.ID() != modules.GrokSubscriptionDriver {
 		t.Fatalf("Grok device authorization = %#v/%t", device, ok)
 	}

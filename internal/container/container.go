@@ -2,6 +2,7 @@
 package container
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"time"
@@ -266,8 +267,10 @@ func BuildContainer() (*dig.Container, error) {
 	if err := dependencyContainer.Invoke(func(
 		credentials *subscription.CredentialManager,
 		service *control.Service,
+		gatewayHandler *gateway.Handler,
 	) {
 		credentials.SetConfigCommitter(service)
+		gatewayHandler.SetQuotaCooldownCalibrator(quotaCooldownCalibratorAdapter{service: service})
 	}); err != nil {
 		return nil, fmt.Errorf("install subscription config committer: %w", err)
 	}
@@ -326,6 +329,23 @@ func newGatewaySharedState(
 
 type runtimeSnapshotReconciler struct {
 	adapters *provideradapter.Registry
+}
+
+type quotaCooldownCalibratorAdapter struct {
+	service *control.Service
+}
+
+func (adapter quotaCooldownCalibratorAdapter) CalibrateQuotaCooldown(
+	ctx context.Context,
+	input gateway.QuotaCooldownCalibrationInput,
+) {
+	adapter.service.CalibrateQuotaCooldown(ctx, control.QuotaCooldownCalibrationInput{
+		GroupID:      input.GroupID,
+		Credential:   input.Credential,
+		AttemptNow:   input.AttemptNow,
+		ErrorType:    input.ErrorType,
+		FallbackWait: input.FallbackWait,
+	})
 }
 
 func newSubscriptionRuntime(registry *channel.Registry) (*subscriptionruntime.Runtime, error) {

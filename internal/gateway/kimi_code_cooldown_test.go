@@ -104,6 +104,9 @@ func newKimiCodeTestHarness(t *testing.T, baseURL string, keys ...string) *kimiC
 	if got := snapshot.Groups[1].HTTP429CredentialCooldown; got != 5*time.Hour {
 		t.Fatalf("compiled GroupView.HTTP429CredentialCooldown = %s, want 5h", got)
 	}
+	if !snapshot.Groups[1].CalibrateHTTP429Cooldown {
+		t.Fatal("compiled GroupView.CalibrateHTTP429Cooldown = false, want true")
+	}
 
 	registry := state.NewCredentialRegistry()
 	if err := registry.ReplaceCredentials(entries); err != nil {
@@ -448,4 +451,97 @@ func TestKimiCodeClientCancelAfterUpstream429PersistsCredentialCooldown(t *testi
 	if gotUntil, ok := harness.registry.CredentialCooldownUntil(1); !ok || !gotUntil.Equal(wantUntil) {
 		t.Fatalf("canceled 429 credential cooldown = %s (%t), want %s", gotUntil, ok, wantUntil)
 	}
+}
+
+type testQuotaCalibratorFunc func(ctx context.Context, input QuotaCooldownCalibrationInput)
+
+func (fn testQuotaCalibratorFunc) CalibrateQuotaCooldown(ctx context.Context, input QuotaCooldownCalibrationInput) {
+	fn(ctx, input)
+}
+
+func TestKimiCodeHTTP429TriggersAsyncCalibrationAndReplicatesShortenedResetTime(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		seenAuthByCall []string
+		rateLimitedKey string
+		gotInput       QuotaCooldownCalibrationInput
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		seenAuthByCall = append(seenAuthByCall, auth)
+		if rateLimitedKey == "" {
+			rateLimitedKey = auth
+		}
+		shouldReject := auth == rateLimitedKey
+		mu.Unlock()
+		if shouldReject {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota","type":"exceeded_current_quota_error"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-kimi-cal","object":"chat.completion","created":1700000000,"model":"kimi-for-coding","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`))
+	}))
+	defer upstream.Close()
+
+	harness := newKimiCodeTestHarness(t, upstream.URL+"/coding/v1", "sk-kimi-one", "sk-kimi-two")
+	calibratedUntil := harness.now.Add(4*time.Hour + 21*time.Minute)
+	harness.handler.SetQuotaCooldownCalibrator(testQuotaCalibratorFunc(func(ctx context.Context, input QuotaCooldownCalibrationInput) {
+		mu.Lock()
+		gotInput = input
+		mu.Unlock()
+		_, _ = harness.sharedHealth.CalibrateQuotaCooldown(ctx, input.Credential, calibratedUntil, input.AttemptNow)
+	}))
+
+	peerCtx, cancelPeer := context.WithCancel(t.Context())
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		harness.peerHealth.Run(peerCtx)
+	}()
+	defer func() {
+		cancelPeer()
+		<-peerDone
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"kimi-for-coding","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer gl-client")
+	req.Header.Set("Content-Type", "application/json")
+	resp := httptest.NewRecorder()
+	harness.engine.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
+	}
+
+	harness.handler.calibrationWG.Wait()
+
+	mu.Lock()
+	limitedAuth := seenAuthByCall[0]
+	recorded := gotInput
+	mu.Unlock()
+
+	limitedID := uint(1)
+	if limitedAuth == "Bearer sk-kimi-two" {
+		limitedID = 2
+	}
+	if recorded.GroupID != 1 || recorded.Credential.ID != limitedID ||
+		recorded.ErrorType != "exceeded_current_quota_error" || recorded.FallbackWait != time.Minute {
+		t.Fatalf("unexpected calibration input: %+v", recorded)
+	}
+	if gotUntil, ok := harness.registry.CredentialCooldownUntil(limitedID); !ok || !gotUntil.Equal(calibratedUntil) {
+		t.Fatalf("local credential %d cooldown = %s (%t), want %s", limitedID, gotUntil, ok, calibratedUntil)
+	}
+	records, err := harness.sharedHealth.ReadHealth(t.Context(), []uint{limitedID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !records[limitedID].QuotaCooldownUntil.Equal(calibratedUntil) {
+		t.Fatalf("Redis QuotaCooldownUntil = %s, want %s", records[limitedID].QuotaCooldownUntil, calibratedUntil)
+	}
+	waitForPeerCooldown(t, harness.peerRegistry, limitedID, calibratedUntil)
 }

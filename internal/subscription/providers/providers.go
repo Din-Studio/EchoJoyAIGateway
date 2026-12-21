@@ -9,6 +9,7 @@ import (
 	"gpt-load/internal/subscription/providers/codex"
 	"gpt-load/internal/subscription/providers/devin"
 	"gpt-load/internal/subscription/providers/grok"
+	"gpt-load/internal/subscription/providers/kimicode"
 	"gpt-load/internal/subscription/providers/muse"
 	subscriptionruntime "gpt-load/internal/subscription/runtime"
 )
@@ -19,6 +20,7 @@ func Implementations() []subscriptionruntime.Implementations {
 		claude.Implementations(),
 		antigravity.Implementations(),
 		grok.Implementations(),
+		kimicode.Implementations(),
 		muse.Implementations(),
 		devin.Implementations(),
 	}

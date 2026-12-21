@@ -113,3 +113,52 @@ func TestQuotaCooldownRecoveryPreservesSharedMirrorIdentityAndOtherCauses(t *tes
 		t.Fatal("explicit restoration left quota cooldowns")
 	}
 }
+
+func TestCalibrateQuotaCooldownShortensExtendsAndGuardsStaleWrites(t *testing.T) {
+	r, _, now := modelCooldownFixture(t)
+	ref, _ := r.CredentialRef(1)
+
+	// No active quota cooldown yet: calibration must not introduce a new cooldown.
+	if accepted, _ := r.CalibrateQuotaCooldown(ref, now.Add(4*time.Hour), now); accepted {
+		t.Fatal("calibrated inactive credential")
+	}
+
+	r.SetQuotaCooldown(ref, "", now.Add(5*time.Hour), now)
+
+	// Shortening from 5h fallback to authoritative 4h21m reset time.
+	shortUntil := now.Add(4*time.Hour + 21*time.Minute)
+	if accepted, changed := r.CalibrateQuotaCooldown(ref, shortUntil, now); !accepted || !changed {
+		t.Fatalf("shorten CalibrateQuotaCooldown = (%t, %t), want (true, true)", accepted, changed)
+	}
+	if got, _ := r.CredentialCooldownUntil(1); !got.Equal(shortUntil) {
+		t.Fatalf("cooldown = %v, want %v", got, shortUntil)
+	}
+
+	// Extending to monthly reset time.
+	longUntil := now.Add(20 * 24 * time.Hour)
+	if accepted, changed := r.CalibrateQuotaCooldown(ref, longUntil, now.Add(time.Second)); !accepted || !changed {
+		t.Fatalf("extend CalibrateQuotaCooldown = (%t, %t), want (true, true)", accepted, changed)
+	}
+	if got, _ := r.CredentialCooldownUntil(1); !got.Equal(longUntil) {
+		t.Fatalf("cooldown = %v, want %v", got, longUntil)
+	}
+
+	// Newer rejection advances lastQuotaRejectedAt; older calibration must be rejected.
+	r.SetQuotaCooldown(ref, "", longUntil, now.Add(10*time.Second))
+	if accepted, _ := r.CalibrateQuotaCooldown(ref, shortUntil, now.Add(5*time.Second)); accepted {
+		t.Fatal("accepted calibration older than lastQuotaRejectedAt")
+	}
+
+	// Manual restore bumps QuotaCooldownGeneration; stale ref must be rejected.
+	r.RestoreRuntimeState(1)
+	if accepted, _ := r.CalibrateQuotaCooldown(ref, shortUntil, now.Add(20*time.Second)); accepted {
+		t.Fatal("accepted calibration after restore")
+	}
+
+	// Expired cooldown must not be re-activated by a late calibration.
+	freshRef, _ := r.CredentialRef(1)
+	r.SetQuotaCooldown(freshRef, "", now.Add(time.Minute), now)
+	if accepted, _ := r.CalibrateQuotaCooldown(freshRef, now.Add(4*time.Hour), now.Add(2*time.Minute)); accepted {
+		t.Fatal("re-activated an already expired cooldown")
+	}
+}
