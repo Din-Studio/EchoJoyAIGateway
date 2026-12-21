@@ -125,7 +125,7 @@ const issues = computed(() =>
   <CredentialCardFrame
     :selected="selected"
     :pending="pending || testState?.state === 'running'"
-    compact
+    :compact="!showQuota"
   >
     <template #heading>
       <AppTooltip :label="t('groupDetail.selectCredential', { name: row.label })"

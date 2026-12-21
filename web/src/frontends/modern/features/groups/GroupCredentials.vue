@@ -1236,7 +1236,8 @@ defineExpose({ refresh })
         v-else
         class="modern-credential-cards"
         :class="{
-          'modern-credential-cards--subscriptions': group.connectionType === 'subscription',
+          'modern-credential-cards--subscriptions':
+            group.connectionType === 'subscription' || Boolean(channel?.quotaObservation),
         }"
       >
         <template v-for="row in rows" :key="row.id + ':' + cardRevision">
