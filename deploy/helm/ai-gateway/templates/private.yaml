@@ -1,0 +1,43 @@
+{{- if .Values.privateService.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.privateService.name | default "ai-private" }}
+  labels:
+    {{- include "ai-gateway.labels" . | nindent 4 }}
+spec:
+  type: NodePort
+  externalTrafficPolicy: {{ .Values.privateService.externalTrafficPolicy | default "Cluster" }}
+  selector:
+    app: {{ include "ai-gateway.fullname" . }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: {{ .Values.service.targetPort }}
+      nodePort: {{ required "privateService.nodePort is required when privateService.enabled is true" .Values.privateService.nodePort }}
+{{- if .Values.privateService.networkPolicy.enabled }}
+{{- if not .Values.privateService.networkPolicy.allowedCIDRs }}
+{{- fail "privateService.networkPolicy.allowedCIDRs must not be empty when privateService.networkPolicy.enabled is true" }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Values.privateService.networkPolicy.name | default "ai-internal-alb" }}
+  labels:
+    {{- include "ai-gateway.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "ai-gateway.fullname" . }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- range .Values.privateService.networkPolicy.allowedCIDRs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - port: {{ .Values.service.targetPort }}
+{{- end }}
+{{- end }}
