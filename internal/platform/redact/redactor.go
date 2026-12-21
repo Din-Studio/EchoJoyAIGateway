@@ -58,11 +58,11 @@ var replacements = []replacement{
 		value:   `${1}${2}` + Placeholder,
 	},
 	{
-		pattern: regexp.MustCompile(`(?i)(^|[\s,({?&])([\"']?(?:api[_-]?key|x-api-key|x-goog-api-key|access[_-]?key|client[_-]?secret|refresh[_-]?token|id[_-]?token|access[_-]?token|key|token)[\"']?\s*[:=]\s*[\"']?)[^\"',\s&})\[\]]+`),
+		pattern: regexp.MustCompile(`(?i)(^|[\s,({?&;])([\"']?(?:api[_-]?key|x-api-key|x-goog-api-key|access[_-]?key|client[_-]?secret|refresh[_-]?token|id[_-]?token|access[_-]?token|key|token)[\"']?\s*[:=]\s*[\"']?)[^\"',\s&})\[\];]+`),
 		value:   `${1}${2}` + Placeholder,
 	},
 	{
-		pattern: regexp.MustCompile(`(?i)(^|[\s,({?&])([\"']?(?:cookie|set-cookie|password|passcode|secret|credential|session|signature)[\"']?\s*[:=]\s*[\"']?)[^\"',\s&})\[\]]+`),
+		pattern: regexp.MustCompile(`(?i)(^|[\s,({?&;])([\"']?(?:cookie|set-cookie|password|passcode|secret|credential|session|signature)[\"']?\s*[:=]\s*[\"']?)[^\"',\s&})\[\];]+`),
 		value:   `${1}${2}` + Placeholder,
 	},
 	{
@@ -70,7 +70,7 @@ var replacements = []replacement{
 		value:   Placeholder,
 	},
 	{
-		pattern: regexp.MustCompile(`(?i)(https?://[^\s?#]+)\?[^\s#]*`),
+		pattern: regexp.MustCompile(`(?i)(https?://[^\s?#"'` + "`" + `<>)\]}]+)\?[^\s#"'` + "`" + `<>)\]}]*`),
 		value:   `${1}?` + Placeholder,
 	},
 }

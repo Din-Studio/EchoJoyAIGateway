@@ -117,13 +117,17 @@ type observationRefreshMode uint8
 const (
 	observationRefreshManual observationRefreshMode = iota
 	observationRefreshAfterReset
+	observationRefreshCalibration
 )
 
 type observationFlight struct {
-	done   chan struct{}
-	result CredentialObservationResponse
-	err    error
-	joined int
+	done                 chan struct{}
+	mode                 observationRefreshMode
+	startedAtMS          int64
+	observationStartedMS int64
+	result               CredentialObservationResponse
+	err                  error
+	joined               int
 }
 
 type observationFlightKey struct {
@@ -155,8 +159,21 @@ func (s *Service) refreshCredentialObservationForTarget(
 	mode observationRefreshMode,
 	expectedTarget *models.Group,
 ) (CredentialObservationResponse, error) {
+	response, _, err := s.refreshCredentialObservationWithMinStart(ctx, groupID, credentialID, mode, expectedTarget, 0, nil)
+	return response, err
+}
+
+func (s *Service) refreshCredentialObservationWithMinStart(
+	ctx context.Context,
+	groupID uint,
+	credentialID uint,
+	mode observationRefreshMode,
+	expectedTarget *models.Group,
+	minStartedAtMS int64,
+	overrideRef *state.CredentialRef,
+) (CredentialObservationResponse, int64, error) {
 	if groupID == 0 || credentialID == 0 {
-		return CredentialObservationResponse{}, app_errors.ErrValidation
+		return CredentialObservationResponse{}, 0, app_errors.ErrValidation
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -166,19 +183,25 @@ func (s *Service) refreshCredentialObservationForTarget(
 		s.observationMu.Lock()
 		if existing := s.observationFlights[key]; existing != nil {
 			existing.joined++
-			followUp := mode == observationRefreshAfterReset
+			followUp := mode == observationRefreshAfterReset ||
+				(mode == observationRefreshCalibration &&
+					(existing.mode != observationRefreshCalibration || existing.startedAtMS < minStartedAtMS))
 			s.observationMu.Unlock()
 			select {
 			case <-ctx.Done():
-				return CredentialObservationResponse{}, ctx.Err()
+				return CredentialObservationResponse{}, 0, ctx.Err()
 			case <-existing.done:
 				if followUp {
 					continue
 				}
-				return existing.result, existing.err
+				return existing.result, existing.observationStartedMS, existing.err
 			}
 		}
-		flight := &observationFlight{done: make(chan struct{})}
+		flight := &observationFlight{
+			done:        make(chan struct{}),
+			mode:        mode,
+			startedAtMS: s.now().UTC().UnixMilli(),
+		}
 		s.observationFlights[key] = flight
 		s.observationMu.Unlock()
 		defer func() {
@@ -189,8 +212,10 @@ func (s *Service) refreshCredentialObservationForTarget(
 			close(flight.done)
 			s.observationMu.Unlock()
 		}()
-		flight.result, flight.err = s.refreshCredentialObservationOnce(ctx, groupID, credentialID, mode, flight, expectedTarget)
-		return flight.result, flight.err
+		flight.result, flight.observationStartedMS, flight.err = s.refreshCredentialObservationOnce(
+			ctx, groupID, credentialID, mode, flight, expectedTarget, overrideRef,
+		)
+		return flight.result, flight.observationStartedMS, flight.err
 	}
 }
 
@@ -231,41 +256,47 @@ func (s *Service) refreshCredentialObservationOnce(
 	mode observationRefreshMode,
 	flight *observationFlight,
 	expectedTarget *models.Group,
-) (CredentialObservationResponse, error) {
+	overrideRef *state.CredentialRef,
+) (CredentialObservationResponse, int64, error) {
 	group, credential, previous, err := s.loadObservationTarget(ctx, groupID, credentialID)
 	if err != nil {
-		return CredentialObservationResponse{}, err
+		return CredentialObservationResponse{}, 0, err
 	}
 	if expectedTarget != nil && !sameSubscriptionTarget(*expectedTarget, group) {
-		return CredentialObservationResponse{}, nil
+		return CredentialObservationResponse{}, 0, nil
 	}
 	network, err := s.credentialNetworkContext(ctx, s.db, group, credential)
 	if err != nil {
-		return CredentialObservationResponse{}, err
+		return CredentialObservationResponse{}, 0, err
 	}
 	ctx = subscriptionruntime.WithNetworkContext(ctx, network)
 	if mode == observationRefreshAfterReset {
 		s.writeMu.Lock()
 		if !s.observationFlightCurrent(groupID, credentialID, flight) {
 			s.writeMu.Unlock()
-			return CredentialObservationResponse{}, nil
+			return CredentialObservationResponse{}, 0, nil
 		}
 		_, invalidateErr := s.invalidateCredentialObservationAfterReset(ctx, credential, &previous)
 		s.writeMu.Unlock()
 		if invalidateErr != nil {
-			return CredentialObservationResponse{}, invalidateErr
+			return CredentialObservationResponse{}, 0, invalidateErr
 		}
 	}
 	now := s.now().UTC()
-	preparedCredential, err := s.prepareStoredSubscriptionCredential(ctx, group, credential)
+	isSubscription := normalizeGroupConnectionType(group.ConnectionType) == models.ConnectionTypeSubscription
+	preparedCredential, err := s.prepareObservationCredential(ctx, group, credential)
 	if err != nil {
-		return CredentialObservationResponse{}, err
+		return CredentialObservationResponse{}, 0, err
+	}
+	sem := s.observationSemaphore
+	if mode == observationRefreshCalibration && s.calibrationSemaphore != nil {
+		sem = s.calibrationSemaphore
 	}
 	select {
-	case s.observationSemaphore <- struct{}{}:
-		defer func() { <-s.observationSemaphore }()
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
 	case <-ctx.Done():
-		return CredentialObservationResponse{}, ctx.Err()
+		return CredentialObservationResponse{}, 0, ctx.Err()
 	}
 	attemptMS := now.UnixMilli()
 	observeContext, cancelObserve := context.WithTimeout(ctx, defaultSubscriptionControlTimeout)
@@ -273,13 +304,14 @@ func (s *Service) refreshCredentialObservationOnce(
 	channelID := channel.ID(group.ChannelID)
 	target, err := s.resolveSubscriptionTarget(channelID, group.Params)
 	if err != nil {
-		return CredentialObservationResponse{}, app_errors.ErrInternalServer
+		return CredentialObservationResponse{}, 0, app_errors.ErrInternalServer
 	}
-	// 恢复不得覆盖本次额度请求在途期间产生的新拒绝。
+	// 恢复与校准均不得覆盖本次额度请求在途期间产生的新拒绝或人工恢复。
+	preObserveRef, preObserveRefOK := s.registry.CredentialRef(credentialID)
 	observationStartedMS := s.now().UTC().UnixMilli()
 	observation, observeErr := s.observeSubscriptionAccount(observeContext, channelID, preparedCredential, target)
 	authRefreshVersion := previous.LastAuthRefreshSecretVersion
-	if subscriptionUpstreamHTTPStatus(observeErr) == http.StatusUnauthorized &&
+	if isSubscription && subscriptionUpstreamHTTPStatus(observeErr) == http.StatusUnauthorized &&
 		(previous.LastAuthRefreshSecretVersion == nil ||
 			*previous.LastAuthRefreshSecretVersion != credential.SecretVersion) &&
 		s.prepareSubscriptionCredential != nil {
@@ -287,10 +319,11 @@ func (s *Service) refreshCredentialObservationOnce(
 		currentFlight := s.observationFlightCurrent(groupID, credentialID, flight)
 		s.writeMu.RUnlock()
 		if !currentFlight {
-			if mode == observationRefreshAfterReset {
-				return CredentialObservationResponse{}, nil
+			if mode == observationRefreshAfterReset || mode == observationRefreshCalibration {
+				return CredentialObservationResponse{}, 0, nil
 			}
-			return s.GetCredentialObservation(ctx, groupID, credentialID)
+			response, getErr := s.GetCredentialObservation(ctx, groupID, credentialID)
+			return response, 0, getErr
 		}
 		preparedCredential, err = s.prepareStoredSubscriptionCredentialWithForce(
 			observeContext,
@@ -303,19 +336,21 @@ func (s *Service) refreshCredentialObservationOnce(
 			s.writeMu.RLock()
 			defer s.writeMu.RUnlock()
 			if !s.observationFlightCurrent(groupID, credentialID, flight) {
-				if mode == observationRefreshAfterReset {
-					return CredentialObservationResponse{}, nil
+				if mode == observationRefreshAfterReset || mode == observationRefreshCalibration {
+					return CredentialObservationResponse{}, 0, nil
 				}
-				return s.GetCredentialObservation(ctx, groupID, credentialID)
+				response, getErr := s.GetCredentialObservation(ctx, groupID, credentialID)
+				return response, 0, getErr
 			}
-			return CredentialObservationResponse{}, err
+			return CredentialObservationResponse{}, 0, err
 		}
 		var refreshed models.Credential
 		if err := s.db.WithContext(observeContext).Select("secret_version").First(&refreshed, credential.ID).Error; err != nil {
-			return CredentialObservationResponse{}, app_errors.ParseDBError(err)
+			return CredentialObservationResponse{}, 0, app_errors.ParseDBError(err)
 		}
 		version := refreshed.SecretVersion
 		authRefreshVersion = &version
+		preObserveRef, preObserveRefOK = s.registry.CredentialRef(credentialID)
 		observationStartedMS = s.now().UTC().UnixMilli()
 		observation, observeErr = s.observeSubscriptionAccount(observeContext, channelID, preparedCredential, target)
 	}
@@ -330,19 +365,29 @@ func (s *Service) refreshCredentialObservationOnce(
 	}
 	// 网络请求期间允许编辑分组；迟到结果不得写入新目标的观测或运行态。
 	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if !s.observationFlightCurrent(groupID, credentialID, flight) {
-		if mode == observationRefreshAfterReset {
-			return CredentialObservationResponse{}, nil
+	writeLocked := true
+	unlockWrite := func() {
+		if writeLocked {
+			writeLocked = false
+			s.writeMu.Unlock()
 		}
-		return s.GetCredentialObservation(ctx, groupID, credentialID)
+	}
+	defer unlockWrite()
+	if !s.observationFlightCurrent(groupID, credentialID, flight) {
+		unlockWrite()
+		if mode == observationRefreshAfterReset || mode == observationRefreshCalibration {
+			return CredentialObservationResponse{}, 0, nil
+		}
+		response, getErr := s.GetCredentialObservation(ctx, groupID, credentialID)
+		return response, 0, getErr
 	}
 	if observeErr != nil {
 		if errors.Is(observeErr, subscriptionruntime.ErrObservationPayloadInvalid) {
-			return s.recordCredentialObservationFailure(
+			response, failErr := s.recordCredentialObservationFailure(
 				ctx, credential, previous, attemptMS,
 				"observation_payload_invalid", "normalize subscription information", nil,
 			)
+			return response, observationStartedMS, failErr
 		}
 		if status := subscriptionUpstreamHTTPStatus(observeErr); status == http.StatusUnauthorized ||
 			status == http.StatusForbidden {
@@ -350,20 +395,23 @@ func (s *Service) refreshCredentialObservationOnce(
 			if status == http.StatusForbidden {
 				code, summary = "observation_access_denied", "access subscription information"
 			}
-			return s.recordCredentialObservationFailure(
+			response, failErr := s.recordCredentialObservationFailure(
 				ctx, credential, previous, attemptMS,
 				code, summary, authRefreshVersion,
 			)
+			return response, observationStartedMS, failErr
 		}
-		return s.recordCredentialObservationFailure(
+		response, failErr := s.recordCredentialObservationFailure(
 			ctx, credential, previous, attemptMS,
 			"observation_upstream_failed", "refresh subscription information", nil,
 		)
+		return response, observationStartedMS, failErr
 	}
 	var parsedSnapshot credentialObservationSnapshotRecord
 	if err := json.Unmarshal(observation.Payload, &parsedSnapshot); err != nil || parsedSnapshot.QuotaWindows == nil {
-		return s.recordCredentialObservationFailure(ctx, credential, previous, attemptMS,
+		response, failErr := s.recordCredentialObservationFailure(ctx, credential, previous, attemptMS,
 			"observation_payload_invalid", "normalize subscription information", nil)
+		return response, observationStartedMS, failErr
 	}
 	var recoveryRef state.CredentialRef
 	var recovered bool
@@ -544,8 +592,9 @@ func (s *Service) refreshCredentialObservationOnce(
 			return CredentialObservationResponse{}, err
 		}
 		response := mapCredentialObservation(row)
-		if mode != observationRefreshAfterReset && previousQuotaFresh &&
+		if mode == observationRefreshManual && previousQuotaFresh &&
 			previous.IdentityFingerprint == credential.IdentityFingerprint &&
+			!hasExhaustedAccountWindow(snapshot.QuotaWindows) &&
 			providerobservation.QuotaRecovered(providerQuotaWindows(previousSnapshot.QuotaWindows), freshWindows) {
 			recoveryRef, recovered = s.registry.CredentialRef(credentialID)
 		}
@@ -563,6 +612,8 @@ func (s *Service) refreshCredentialObservationOnce(
 			s.applyCredentialQuotaObservation(credentialID, &response)
 		}
 	})
+	// 释放全局写锁后再执行 Redis 共享健康通信与只读用量聚合，避免控制面阻塞。
+	unlockWrite()
 	if finishErr == nil {
 		if recovered {
 			if _, err := s.sharedHealth.RestoreObservedQuota(ctx, recoveryRef, observationStartedMS); err != nil {
@@ -573,10 +624,22 @@ func (s *Service) refreshCredentialObservationOnce(
 					}
 				})
 			}
+		} else if response.State == string(models.CredentialObservationFresh) && response.Snapshot != nil && s.channelCalibratesHTTP429Cooldown(channelID) {
+			if until, ok := authoritativeExhaustedResetUntil(response.Snapshot.QuotaWindows, s.now().UTC()); ok {
+				calibrationRef, hasRef := preObserveRef, preObserveRefOK
+				if overrideRef != nil && overrideRef.ID == credentialID {
+					calibrationRef, hasRef = *overrideRef, true
+				}
+				if hasRef {
+					s.applyCalibratedQuotaCooldown(ctx, calibrationRef, until, time.UnixMilli(observationStartedMS).UTC())
+				}
+			}
 		}
-		s.enrichCredentialObservationUsage(ctx, credentialID, &response)
+		if mode != observationRefreshCalibration {
+			s.enrichCredentialObservationUsage(ctx, credentialID, &response)
+		}
 	}
-	return response, finishErr
+	return response, observationStartedMS, finishErr
 }
 
 func mergeObservationPlanSummary(previous, current ObservationPlanSummary) ObservationPlanSummary {
@@ -776,7 +839,7 @@ func (s *Service) loadObservationTarget(ctx context.Context, groupID, credential
 		if err := tx.Take(&group, groupID).Error; err != nil {
 			return err
 		}
-		if normalizeGroupConnectionType(group.ConnectionType) != models.ConnectionTypeSubscription {
+		if s.subscriptions == nil {
 			return app_errors.ErrValidation
 		}
 		if _, supported := s.subscriptions.QuotaObservation(channel.ID(group.ChannelID)); !supported {
@@ -861,12 +924,34 @@ func (s *Service) restoreCredentialQuotaObservations(ctx context.Context) error 
 		return app_errors.ParseDBError(err)
 	}
 	identities := make(map[uint]string, len(credentials))
+	credentialGroupIDs := make(map[uint]uint, len(credentials))
+	groupIDSet := make(map[uint]struct{}, len(credentials))
+	groupIDs := make([]uint, 0, len(credentials))
 	for _, credential := range credentials {
 		identities[credential.ID] = credential.IdentityFingerprint
+		credentialGroupIDs[credential.ID] = credential.GroupID
+		if _, seen := groupIDSet[credential.GroupID]; !seen {
+			groupIDSet[credential.GroupID] = struct{}{}
+			groupIDs = append(groupIDs, credential.GroupID)
+		}
+	}
+	groupsByID := make(map[uint]models.Group, len(groupIDs))
+	if len(groupIDs) > 0 {
+		var groups []models.Group
+		if err := s.db.WithContext(ctx).Where("id IN ?", groupIDs).Find(&groups).Error; err != nil {
+			return app_errors.ParseDBError(err)
+		}
+		for _, group := range groups {
+			groupsByID[group.ID] = group
+		}
 	}
 	for _, observation := range observations {
 		identity, exists := identities[observation.CredentialID]
 		if !exists {
+			continue
+		}
+		group, ok := groupsByID[credentialGroupIDs[observation.CredentialID]]
+		if !ok || !s.loadsCredentialObservation(group) {
 			continue
 		}
 		response := presentCredentialObservation(observation, identity)

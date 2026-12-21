@@ -441,8 +441,8 @@ async function runAccountBatch(
   action: AccountBatchAction,
   targets = rows.value.filter((row) => selected.value.has(row.id)),
 ): Promise<void> {
-  if (busy.value || accountBatchPending.value || props.group.connectionType !== 'subscription')
-    return
+  if (busy.value || accountBatchPending.value) return
+  if (action === 'download' && props.group.connectionType !== 'subscription') return
   if (action === 'sync') targets = targets.filter((row) => !syncPending(row.id))
   if (!targets.length) return
   if (
@@ -1129,7 +1129,7 @@ defineExpose({ refresh })
                 @click="openBatchTest"
               />
               <AppIconButton
-                v-if="group.connectionType === 'subscription' && channel?.quotaObservation"
+                v-if="channel?.quotaObservation"
                 :icon="RefreshCw"
                 :label="t('groupWorkflows.syncSelected')"
                 size="sm"
@@ -1261,10 +1261,13 @@ defineExpose({ refresh })
           <APIKeyCredentialCard
             v-else
             :row="row"
+            :channel="channel"
             :selected="selected.has(row.id)"
-            :pending="mutating === row.id"
+            :pending="mutating === row.id || syncPending(row.id)"
+            :pending-action="syncPending(row.id) ? 'quota' : undefined"
+            :sync-succeeded="syncSucceeded.has(row.id)"
             :test-state="testBatchItems.get(row.id)"
-            :disabled="busy"
+            :disabled="busy || syncPending(row.id)"
             :error="cardErrors.get(row.id)"
             :resolve-secret="copySecret(row.id)"
             :save-name="(name) => saveName(row, name)"

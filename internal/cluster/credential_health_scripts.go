@@ -120,6 +120,15 @@ elseif op == 'quota_cooldown' then
       changed = true
     end
   end
+elseif op == 'calibrate_quota_cooldown' then
+  local untilMS, observedMS = tonumber(ARGV[8]), tonumber(ARGV[9])
+  local current = num('qcd')
+  if (redis.call('HGET', key, 'qg') or '0') ~= ARGV[10] or observedMS < num('qr') or current <= observedMS then
+    accepted = false
+  elseif current ~= untilMS then
+    redis.call('HSET', key, 'qcd', ARGV[8])
+    changed = true
+  end
 elseif op == 'restore_observed_quota' then
   if (redis.call('HGET', key, 'qg') or '0') ~= ARGV[9] or tonumber(ARGV[8]) <= num('qr') then
     accepted = false

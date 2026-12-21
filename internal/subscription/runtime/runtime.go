@@ -394,8 +394,15 @@ func compileRuntime(
 		}
 		if descriptor.Connection.Type != string(spec.ConnectionSubscription) {
 			if bindings.SubscriptionDriver != "" || bindings.ModelDiscovery != "" ||
-				bindings.QuotaObservation != "" || bindings.ResetCreditAction != "" {
+				bindings.ResetCreditAction != "" {
 				return nil, fmt.Errorf("compile subscription runtime: API key channel %q binds subscription capabilities", descriptor.ID)
+			}
+			if bindings.QuotaObservation != "" {
+				observation, ok := observationByID[spec.ExtensionID(bindings.QuotaObservation)]
+				if !ok {
+					return nil, fmt.Errorf("compile subscription runtime: channel %q references unknown quota observation %q", descriptor.ID, bindings.QuotaObservation)
+				}
+				result.byChannel[descriptor.ID] = channelRuntime{observation: observation}
 			}
 			continue
 		}
@@ -607,7 +614,10 @@ func (runtime *Runtime) ChannelIDs() []channel.ID {
 		return nil
 	}
 	result := make([]channel.ID, 0, len(runtime.byChannel))
-	for id := range runtime.byChannel {
+	for id, value := range runtime.byChannel {
+		if value.driver == nil {
+			continue
+		}
 		result = append(result, id)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })

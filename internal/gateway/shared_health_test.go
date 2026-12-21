@@ -52,6 +52,10 @@ func (store *recordingHealthStore) CooldownQuota(_ context.Context, ref state.Cr
 	return store.record("quota_cooldown", ref)
 }
 
+func (store *recordingHealthStore) CalibrateQuotaCooldown(_ context.Context, ref state.CredentialRef, _, _ time.Time) (state.SharedHealthResult, error) {
+	return store.record("calibrate_quota_cooldown", ref)
+}
+
 func (store *recordingHealthStore) RestoreObservedQuota(_ context.Context, ref state.CredentialRef, _ int64) (state.SharedHealthResult, error) {
 	return store.record("restore_observed_quota", ref)
 }

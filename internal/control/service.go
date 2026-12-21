@@ -98,6 +98,7 @@ type Service struct {
 	observationMu         sync.Mutex
 	observationFlights    map[observationFlightKey]*observationFlight
 	observationSemaphore  chan struct{}
+	calibrationSemaphore  chan struct{}
 }
 
 type credentialRuntimeRetirer interface {
@@ -276,6 +277,7 @@ func NewService(
 		operationRecoveryWake: make(chan struct{}, 1),
 		observationFlights:    make(map[observationFlightKey]*observationFlight),
 		observationSemaphore:  make(chan struct{}, 1),
+		calibrationSemaphore:  make(chan struct{}, 4),
 	}
 	if cfg != nil {
 		service.environmentProxy = outboundproxy.Environment()

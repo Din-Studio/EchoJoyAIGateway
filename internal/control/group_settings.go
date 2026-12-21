@@ -363,7 +363,7 @@ func (s *Service) UpdateGroupSettings(
 			if err != nil {
 				return err
 			}
-			if group.ConnectionType == models.ConnectionTypeSubscription {
+			if s.loadsCredentialObservation(group) {
 				credentialIDs := tx.Model(&models.Credential{}).Select("id").Where("group_id = ?", groupID)
 				if err := tx.Model(&models.CredentialObservation{}).Where("credential_id IN (?)", credentialIDs).
 					Updates(map[string]any{

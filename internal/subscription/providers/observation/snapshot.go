@@ -12,6 +12,8 @@ const (
 const (
 	QuotaLabelSession       = "session"
 	QuotaLabelWeekly        = "weekly"
+	QuotaLabelMonthlyTotal  = "monthly_total"
+	QuotaLabelMonthlyCode   = "monthly_code"
 	QuotaLabelExtraUsage    = "extra_usage"
 	QuotaLabelIncludedUsage = "included_usage"
 	QuotaLabelPayAsYouGo    = "pay_as_you_go"

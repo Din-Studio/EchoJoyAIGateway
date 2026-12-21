@@ -76,3 +76,75 @@ func TestQuotaCooldownRecoveryAcrossReplicas(t *testing.T) {
 		t.Fatal("explicit restore left health state")
 	}
 }
+
+func TestCalibrateQuotaCooldownShortensExtendsAndReplicatesAcrossReplicas(t *testing.T) {
+	server, client := newTestClient(t)
+	a := newHealthRegistry(t, healthTestEntry(1, 7))
+	b := newHealthRegistry(t, healthTestEntry(1, 7))
+	first := NewCredentialHealth(client, a)
+	second := NewCredentialHealth(newClientForServer(t, server, "calibrate-peer"), b)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	ref := mustRef(t, a, 1)
+
+	must := func(result state.SharedHealthResult, err error) state.SharedHealthResult {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+
+	// Inactive credential must reject calibration.
+	if must(first.CalibrateQuotaCooldown(ctx, ref, now.Add(4*time.Hour), now)).Accepted {
+		t.Fatal("calibrated inactive credential")
+	}
+
+	// Apply 5h fallback cooldown.
+	fallbackUntil := now.Add(5 * time.Hour)
+	if !must(first.CooldownQuota(ctx, ref, "", fallbackUntil, now)).Accepted {
+		t.Fatal("initial CooldownQuota rejected")
+	}
+
+	// Shorten to authoritative 4h21m reset and replicate to peer.
+	shortUntil := now.Add(4*time.Hour + 21*time.Minute)
+	res := must(first.CalibrateQuotaCooldown(ctx, ref, shortUntil, now))
+	if !res.Accepted || !res.Changed {
+		t.Fatalf("shorten CalibrateQuotaCooldown = %+v, want accepted+changed", res)
+	}
+	if err := second.Hydrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := viewOf(t, b, 1).cooldown; got != shortUntil.UnixMilli() {
+		t.Fatalf("peer cooldown = %d, want %d", got, shortUntil.UnixMilli())
+	}
+
+	// Extend to 20d monthly reset.
+	longUntil := now.Add(20 * 24 * time.Hour)
+	res = must(first.CalibrateQuotaCooldown(ctx, ref, longUntil, now.Add(time.Second)))
+	if !res.Accepted || !res.Changed {
+		t.Fatalf("extend CalibrateQuotaCooldown = %+v, want accepted+changed", res)
+	}
+
+	// Newer rejection rejects older observation.
+	must(first.CooldownQuota(ctx, ref, "", longUntil, now.Add(10*time.Second)))
+	if must(first.CalibrateQuotaCooldown(ctx, ref, shortUntil, now.Add(5*time.Second))).Accepted {
+		t.Fatal("accepted stale calibration older than newer rejection")
+	}
+
+	// Manual restore rejects stale calibration even after re-cooling under new generation.
+	must(first.Restore(ctx, ref, true, true))
+	if must(first.CalibrateQuotaCooldown(ctx, ref, shortUntil, now.Add(20*time.Second))).Accepted {
+		t.Fatal("accepted calibration after restore")
+	}
+	fresh := mustRef(t, a, 1)
+	must(first.CooldownQuota(ctx, fresh, "", fallbackUntil, now.Add(25*time.Second)))
+	if must(first.CalibrateQuotaCooldown(ctx, ref, shortUntil, now.Add(30*time.Second))).Accepted {
+		t.Fatal("accepted calibration with pre-restore generation")
+	}
+
+	// Expired cooldown must not be re-activated.
+	if must(first.CalibrateQuotaCooldown(ctx, fresh, now.Add(10*time.Hour), fallbackUntil.Add(time.Second))).Accepted {
+		t.Fatal("re-activated an already expired cooldown in Redis")
+	}
+}
