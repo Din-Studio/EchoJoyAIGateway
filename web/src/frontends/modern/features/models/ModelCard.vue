@@ -36,6 +36,23 @@ const { t, n, locale } = useI18n()
 const protocolsLabel = computed(() =>
   props.model.protocols.map((value) => protocolLabel(value, t)).join('\n'),
 )
+const reasoningLevels = computed(() => props.model.capability?.supported_reasoning_levels ?? [])
+const reasoningSummary = computed(() => {
+  if (!reasoningLevels.value.length) return ''
+  if (reasoningLevels.value.length <= 4)
+    return t('modelManager.reasoning.cardLevels', {
+      levels: reasoningLevels.value.join(' / '),
+    })
+  return t('modelManager.reasoning.cardCount', { count: n(reasoningLevels.value.length) })
+})
+const reasoningTooltip = computed(() => {
+  if (!reasoningLevels.value.length) return ''
+  const levels = reasoningLevels.value.join(' / ')
+  const defaultLevel = props.model.capability?.default_reasoning_level
+  return defaultLevel
+    ? t('modelManager.reasoning.cardTooltipWithDefault', { levels, defaultLevel })
+    : t('modelManager.reasoning.cardTooltip', { levels })
+})
 const groupCount = computed(() => modelGroupCount(props.model))
 function price(source: ModelSource, field: PriceField): string {
   return modelUnitPrice(source.price.prices[field], source.price.currency, locale.value)
@@ -79,7 +96,8 @@ function hiddenGroupsLabel(source: ModelSource): string {
       ><AppIcon :icon="ChevronRight" size="sm"
     /></AppButton>
     <div class="modern-model-mobile-meta">
-      <span>{{ t('modelManager.protocolCount', { count: n(model.protocols.length) }) }}</span
+      <span v-if="reasoningSummary">{{ reasoningSummary }}</span
+      ><span>{{ t('modelManager.protocolCount', { count: n(model.protocols.length) }) }}</span
       ><span>{{ t('modelManager.sourceCount', { count: n(model.sources.length) }) }}</span
       ><span v-if="admin">{{ t('modelManager.groupCount', { count: n(groupCount) }) }}</span>
     </div>
@@ -129,6 +147,9 @@ function hiddenGroupsLabel(source: ModelSource): string {
   >
     <header class="modern-model-card-heading">
       <span class="modern-model-card-name"><AppCopyValue :value="model.name" /></span>
+      <AppTooltip v-if="reasoningSummary" :label="reasoningTooltip">
+        <span tabindex="0" class="modern-model-card-meta">{{ reasoningSummary }}</span>
+      </AppTooltip>
       <AppTooltip :label="protocolsLabel">
         <span tabindex="0" class="modern-model-card-meta">{{
           t('modelManager.protocolCount', { count: n(model.protocols.length) })

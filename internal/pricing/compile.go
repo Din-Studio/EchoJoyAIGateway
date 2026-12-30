@@ -117,6 +117,19 @@ func (table *Table) Lookup(identity Identity) (Rule, bool) {
 	return cloneRule(rule), true
 }
 
+// LookupClient returns an immutable copy of the unified client-model price rule.
+func (table *Table) LookupClient(clientModel string) (ClientRule, bool) {
+	if table == nil {
+		return ClientRule{}, false
+	}
+	rule, ok := table.clientRules[clientModel]
+	if !ok {
+		return ClientRule{}, false
+	}
+	rule.ContextTiers, rule.ModeSchedules = cloneSchedules(rule.ContextTiers, rule.ModeSchedules)
+	return rule, true
+}
+
 func validateRule(rule Rule) error {
 	if err := validateIdentity(rule.Identity); err != nil {
 		return err

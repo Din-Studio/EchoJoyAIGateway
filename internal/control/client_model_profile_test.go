@@ -39,7 +39,7 @@ func TestClientModelProfileHTTPPersistsAndResetsOverrides(t *testing.T) {
 	newTestServer(t, &config.Config{AuthKey: authTestKey}, fixture.service).RegisterRoutes(engine)
 
 	initial := readClientModelProfile(t, engine, http.MethodGet, "/api/models/profile?model=client", "", authTestKey)
-	if initial.HasOverrides || initial.Automatic.ContextWindow == nil || *initial.Automatic.ContextWindow != 272000 ||
+	if initial.HasOverrides || initial.MatchedTemplate || initial.Automatic.ContextWindow == nil || *initial.Automatic.ContextWindow != 272000 ||
 		initial.Effective.DisplayName != "client" {
 		t.Fatalf("initial profile = %#v", initial)
 	}
@@ -205,4 +205,25 @@ func readProjectModelList(t *testing.T, engine *gin.Engine, token string) Projec
 		t.Fatal(err)
 	}
 	return envelope.Data
+}
+
+func TestClientModelProfileMatchedTemplate(t *testing.T) {
+	t.Parallel()
+	snapshot := &state.ConfigSnapshot{}
+
+	builtIn, err := clientModelProfile(snapshot, "gpt-6-astra")
+	if err != nil {
+		t.Fatalf("clientModelProfile(gpt-6-astra) error = %v", err)
+	}
+	if !builtIn.MatchedTemplate {
+		t.Fatalf("gpt-6-astra MatchedTemplate = false, want true")
+	}
+
+	custom, err := clientModelProfile(snapshot, "k3.1-pro")
+	if err != nil {
+		t.Fatalf("clientModelProfile(k3.1-pro) error = %v", err)
+	}
+	if custom.MatchedTemplate {
+		t.Fatalf("k3.1-pro MatchedTemplate = true, want false")
+	}
 }

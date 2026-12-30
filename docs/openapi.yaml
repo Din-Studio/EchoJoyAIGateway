@@ -2838,6 +2838,9 @@ components:
             - $ref: '#/components/schemas/ClientModelPrice'
             - type: 'null'
           description: 统一价；未设置时为 `null`，该模型的请求费用按未定价处理。
+        capability:
+          $ref: '#/components/schemas/ClientModelCapability'
+          description: 模型对外能力摘要，由上游目录元数据、精确命中的内置 Codex 模板和显式覆盖配置合并得出；无任何能力字段时省略。
         protocols:
           type: array
           description: 可用的入口协议，按固定协议顺序排列。
@@ -2846,6 +2849,41 @@ components:
           type: array
           description: 按 `model_id`、`price.channel_id` 升序。
           items: { $ref: '#/components/schemas/ProjectUpstreamModel' }
+
+    ClientModelCapability:
+      type: object
+      description: 面向调用方和管理端的模型能力视图；非内置 Codex 模型无显式覆盖时不回退到 gpt-5.5。
+      properties:
+        attachment: { type: boolean }
+        reasoning: { type: boolean }
+        tool_call: { type: boolean }
+        structured_output: { type: boolean }
+        temperature: { type: boolean }
+        modalities:
+          type: object
+          properties:
+            input:
+              type: array
+              items: { type: string }
+            output:
+              type: array
+              items: { type: string }
+        limits:
+          type: object
+          properties:
+            context: { type: integer }
+            input: { type: integer }
+            output: { type: integer }
+        supported_reasoning_levels:
+          type: array
+          items: { type: string, enum: [none, minimal, low, medium, high, xhigh, max, ultra, persistent] }
+        default_reasoning_level:
+          type: string
+          enum: [none, minimal, low, medium, high, xhigh, max, ultra, persistent]
+        supports_reasoning_effort_updates: { type: boolean }
+        service_tiers:
+          type: array
+          items: { type: string, enum: [priority, ultrafast] }
 
     ClientModelProfile:
       type: object
@@ -2985,13 +3023,14 @@ components:
 
     ClientModelProfileResponse:
       type: object
-      required: [client_model, automatic, overrides, effective, has_overrides]
+      required: [client_model, automatic, overrides, effective, has_overrides, matched_template]
       properties:
         client_model: { type: string }
         automatic: { $ref: '#/components/schemas/ClientModelProfile' }
         overrides: { $ref: '#/components/schemas/ClientModelOverrides' }
         effective: { $ref: '#/components/schemas/ClientModelProfile' }
         has_overrides: { type: boolean, description: 只统计资料覆盖，不计目录选择与排序覆盖。 }
+        matched_template: { type: boolean, description: 是否精确命中内置 Codex 模板（自动模型恒为 false）。 }
 
     ProjectModelCollection:
       type: object

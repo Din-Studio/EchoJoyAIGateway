@@ -6,6 +6,7 @@ import { sortProtocols } from '@modern/i18n/protocols'
 export const modelsKey = ['modern', 'models'] as const
 export const modelContextKey = (model: string, groups: string) =>
   [...modelsKey, 'context', model, groups] as const
+export const modelProfileKey = (model: string) => [...modelsKey, 'profile', model] as const
 export const modelSourceKey = (id: number) => [...modelsKey, 'source', id] as const
 export const priceFields = ['input', 'output', 'cache_read', 'cache_write'] as const
 export const modelProfileFields = [
@@ -92,9 +93,23 @@ export interface ClientModelPrice extends PriceSchedules {
   model: string
   updatedAt: number
 }
+export interface ModelCapability {
+  attachment?: boolean
+  reasoning?: boolean
+  tool_call?: boolean
+  structured_output?: boolean
+  temperature?: boolean
+  modalities?: { input?: string[]; output?: string[] }
+  limits?: { context?: number; input?: number; output?: number }
+  supported_reasoning_levels?: ModelReasoningLevel[]
+  default_reasoning_level?: ModelReasoningLevel
+  supports_reasoning_effort_updates?: boolean
+  service_tiers?: ModelServiceTier[]
+}
 export interface RequestModel {
   name: string
   price: ClientModelPrice | null
+  capability: ModelCapability | null
   protocols: string[]
   sources: ModelSource[]
 }
@@ -117,6 +132,7 @@ export interface ModelProfile {
   overrides: ModelProfileOverrides
   effective: ModelProfileValues
   hasOverrides: boolean
+  matchedTemplate: boolean
 }
 export interface ModelSourceDetail {
   model: string
@@ -315,6 +331,51 @@ function profileOverrides(value: unknown): ModelProfileOverrides {
     overrides.service_tiers = uniqueOptions(row.service_tiers, modelServiceTiers)
   return overrides
 }
+function readModelCapability(value: unknown): ModelCapability | null {
+  if (value === undefined || value === null) return null
+  const row = record(value)
+  const result: ModelCapability = {}
+  if (row.attachment !== undefined && row.attachment !== null)
+    result.attachment = boolean(row.attachment)
+  if (row.reasoning !== undefined && row.reasoning !== null)
+    result.reasoning = boolean(row.reasoning)
+  if (row.tool_call !== undefined && row.tool_call !== null)
+    result.tool_call = boolean(row.tool_call)
+  if (row.structured_output !== undefined && row.structured_output !== null)
+    result.structured_output = boolean(row.structured_output)
+  if (row.temperature !== undefined && row.temperature !== null)
+    result.temperature = boolean(row.temperature)
+  if (row.modalities !== undefined && row.modalities !== null) {
+    const modalities = record(row.modalities)
+    result.modalities = {
+      ...(modalities.input != null ? { input: list(modalities.input).map(text) } : {}),
+      ...(modalities.output != null ? { output: list(modalities.output).map(text) } : {}),
+    }
+  }
+  if (row.limits !== undefined && row.limits !== null) {
+    const limits = record(row.limits)
+    result.limits = {
+      ...(limits.context != null ? { context: integer(limits.context) } : {}),
+      ...(limits.input != null ? { input: integer(limits.input) } : {}),
+      ...(limits.output != null ? { output: integer(limits.output) } : {}),
+    }
+  }
+  if (row.supported_reasoning_levels !== undefined && row.supported_reasoning_levels !== null)
+    result.supported_reasoning_levels = uniqueOptions(
+      row.supported_reasoning_levels,
+      modelReasoningLevels,
+    )
+  if (row.default_reasoning_level !== undefined && row.default_reasoning_level !== null)
+    result.default_reasoning_level = oneOf(row.default_reasoning_level, modelReasoningLevels)
+  if (
+    row.supports_reasoning_effort_updates !== undefined &&
+    row.supports_reasoning_effort_updates !== null
+  )
+    result.supports_reasoning_effort_updates = boolean(row.supports_reasoning_effort_updates)
+  if (row.service_tiers !== undefined && row.service_tiers !== null)
+    result.service_tiers = uniqueOptions(row.service_tiers, modelServiceTiers)
+  return result
+}
 export function readModelProfile(value: unknown): ModelProfile {
   const row = record(value)
   return {
@@ -323,6 +384,7 @@ export function readModelProfile(value: unknown): ModelProfile {
     overrides: profileOverrides(row.overrides),
     effective: profileValues(row.effective),
     hasOverrides: boolean(row.has_overrides),
+    matchedTemplate: row.matched_template === undefined ? false : boolean(row.matched_template),
   }
 }
 function source(value: unknown): ModelSource {
@@ -360,6 +422,7 @@ export async function getModels(client: ApiClient, filters: ModelFilters, signal
       return {
         name,
         price,
+        capability: readModelCapability(model.capability),
         protocols: sortProtocols(list(model.protocols).map(text)),
         sources: list(model.upstream_models).map(source),
       }
@@ -479,6 +542,33 @@ export async function resetModelPrice(client: ApiClient, id: number, signal: Abo
 export async function syncModelPrices(client: ApiClient, signal: AbortSignal): Promise<void> {
   const result = record(await client.request('/api/model-prices/sync', { method: 'POST', signal }))
   if (result.error_code) throw new InvalidResponseError()
+}
+
+export async function getModelProfile(
+  client: ApiClient,
+  model: string,
+  signal: AbortSignal,
+): Promise<ModelProfile> {
+  const params = new URLSearchParams({ model })
+  const result = readModelProfile(await client.request(`/api/models/profile?${params}`, { signal }))
+  if (result.clientModel !== model) throw new InvalidResponseError()
+  return result
+}
+export async function saveModelProfile(
+  client: ApiClient,
+  model: string,
+  overrides: ModelProfileOverrides,
+  signal: AbortSignal,
+): Promise<ModelProfile> {
+  const result = readModelProfile(
+    await client.request('/api/models/profile', {
+      method: 'PUT',
+      json: { client_model: model, overrides },
+      signal,
+    }),
+  )
+  if (result.clientModel !== model) throw new InvalidResponseError()
+  return result
 }
 
 export const clientCatalogKey = [...modelsKey, 'client-catalog'] as const

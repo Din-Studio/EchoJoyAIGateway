@@ -260,3 +260,88 @@ func TestCodexClientUpdateCapabilities(t *testing.T) {
 		t.Fatal("unknown model advertises updates")
 	}
 }
+
+func TestResolveExactClientModelCapabilitiesSkipsGenericFallback(t *testing.T) {
+	exact, matched, err := ResolveExactClientModelCapabilities("gpt-6-astra", ClientModelOverrides{}, false)
+	if err != nil || !matched {
+		t.Fatalf("ResolveExactClientModelCapabilities(gpt-6-astra) = %#v, matched=%t, err=%v", exact, matched, err)
+	}
+	if !reflect.DeepEqual(exact.SupportedReasoningLevels, []string{"low", "medium", "high", "xhigh", "max", "ultra"}) ||
+		exact.DefaultReasoningLevel == nil || *exact.DefaultReasoningLevel != "low" ||
+		exact.SupportsReasoningEffortUpdates == nil || !*exact.SupportsReasoningEffortUpdates {
+		t.Fatalf("unexpected exact Codex capabilities: %#v", exact)
+	}
+
+	// Non-Codex model without capability overrides must not inherit gpt-5.5.
+	enabled := true
+	displayName := "Claude Sonnet"
+	if got, matched, err := ResolveExactClientModelCapabilities(
+		"claude-sonnet-4-5",
+		ClientModelOverrides{CatalogEnabled: &enabled, DisplayName: &displayName},
+		false,
+	); err != nil || matched || len(got.SupportedReasoningLevels) != 0 || got.DefaultReasoningLevel != nil {
+		t.Fatalf("non-Codex model unexpectedly inherited template: %#v, matched=%t, err=%v", got, matched, err)
+	}
+
+	// Explicit reasoning overrides apply to non-Codex models without setting updates flag.
+	levels := []string{"low", "high"}
+	got, matched, err := ResolveExactClientModelCapabilities(
+		"claude-sonnet-4-5",
+		ClientModelOverrides{SupportedReasoningLevels: &levels, DefaultReasoningLevel: ptr("high")},
+		false,
+	)
+	if err != nil || !matched || !reflect.DeepEqual(got.SupportedReasoningLevels, levels) ||
+		got.DefaultReasoningLevel == nil || *got.DefaultReasoningLevel != "high" ||
+		got.SupportsReasoningEffortUpdates != nil {
+		t.Fatalf("unexpected non-Codex override capabilities: %#v, matched=%t, err=%v", got, matched, err)
+	}
+
+	// Auto-models must not inherit same-named Codex template when forceNoTemplate is true.
+	if got, matched, err := ResolveExactClientModelCapabilities("gpt-6-astra", ClientModelOverrides{}, true); err != nil || matched || len(got.SupportedReasoningLevels) != 0 {
+		t.Fatalf("forceNoTemplate inherited Codex template: %#v, matched=%t, err=%v", got, matched, err)
+	}
+}
+
+func TestResolveClientModelCapabilityMergesCatalogAndOverrides(t *testing.T) {
+	yes := true
+	ctx200k := int64(200_000)
+	meta := &ModelMetadata{
+		Capabilities: ModelCapabilities{Reasoning: &yes, ToolCall: &yes},
+		Modalities:   ModelModalities{Input: []string{"text", "image"}, Output: []string{"text"}},
+		Limits:       ModelLimits{Context: &ctx200k},
+	}
+
+	// Non-Codex model without overrides keeps catalog metadata and omits reasoning levels.
+	got := ResolveClientModelCapability(meta, "claude-sonnet-4-5", ClientModelOverrides{}, false)
+	if got == nil || got.Reasoning == nil || !*got.Reasoning || len(got.SupportedReasoningLevels) != 0 || got.DefaultReasoningLevel != nil {
+		t.Fatalf("ResolveClientModelCapability(non-Codex) = %#v", got)
+	}
+
+	// Empty metadata and non-Codex model with no overrides yields nil.
+	if got := ResolveClientModelCapability(nil, "unknown-model", ClientModelOverrides{}, false); got != nil {
+		t.Fatalf("ResolveClientModelCapability(empty) = %#v, want nil", got)
+	}
+
+	// Exact Codex model merges template reasoning levels while preserving catalog context unless overridden.
+	got = ResolveClientModelCapability(meta, "gpt-6-astra", ClientModelOverrides{}, false)
+	if got == nil || got.Limits == nil || *got.Limits.Context != 200_000 ||
+		got.DefaultReasoningLevel == nil || *got.DefaultReasoningLevel != "low" ||
+		len(got.SupportedReasoningLevels) != 6 {
+		t.Fatalf("ResolveClientModelCapability(gpt-6-astra) = %#v", got)
+	}
+}
+
+func TestHasBuiltInCodexTemplate(t *testing.T) {
+	matched, err := HasBuiltInCodexTemplate("gpt-6-astra")
+	if err != nil || !matched {
+		t.Fatalf("HasBuiltInCodexTemplate(gpt-6-astra) = %t, %v; want true, nil", matched, err)
+	}
+	matched, err = HasBuiltInCodexTemplate("gpt-5.5")
+	if err != nil || !matched {
+		t.Fatalf("HasBuiltInCodexTemplate(gpt-5.5) = %t, %v; want true, nil", matched, err)
+	}
+	matched, err = HasBuiltInCodexTemplate("k3.1-pro")
+	if err != nil || matched {
+		t.Fatalf("HasBuiltInCodexTemplate(k3.1-pro) = %t, %v; want false, nil", matched, err)
+	}
+}

@@ -11,8 +11,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"gpt-load/internal/catalog"
 	"gpt-load/internal/dialect"
 	"gpt-load/internal/execution"
+	"gpt-load/internal/pricing"
 	"gpt-load/internal/protocol"
 	"gpt-load/internal/scheduler"
 	"gpt-load/internal/state"
@@ -26,15 +28,18 @@ const (
 var errModelListTooLarge = errors.New("model list exceeds response limit")
 
 type openAIModelList struct {
-	Object string        `json:"object"`
-	Data   []openAIModel `json:"data"`
+	Object                   string        `json:"object"`
+	AccessKeyPriceMultiplier string        `json:"access_key_price_multiplier,omitempty"`
+	Data                     []openAIModel `json:"data"`
 }
 
 type openAIModel struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	OwnedBy string `json:"owned_by"`
+	ID         string                         `json:"id"`
+	Object     string                         `json:"object"`
+	Created    int64                          `json:"created"`
+	OwnedBy    string                         `json:"owned_by"`
+	Capability *catalog.ClientModelCapability `json:"capability"`
+	Price      *openAIModelPrice              `json:"price"`
 }
 
 type anthropicModelList struct {
@@ -197,7 +202,17 @@ func (handler *Handler) writeVisibleModelList(
 	if codexRequest {
 		body, err = buildCodexModelList(snapshot, accessKey, handler.modelListLimit, ginContext.Query("client_version"))
 	} else {
-		body, err = buildVisibleModelList(snapshot, accessKey, value, handler.modelListLimit)
+		var priceTable *pricing.Table
+		if handler.priceTables != nil {
+			priceTable = handler.priceTables.Load()
+		}
+		var catalogSnapshot *catalog.Snapshot
+		if handler.catalog != nil {
+			catalogSnapshot = handler.catalog.Load()
+		}
+		body, err = buildVisibleModelListWithContext(
+			snapshot, priceTable, catalogSnapshot, accessKey, value, handler.modelListLimit,
+		)
 	}
 	if err != nil {
 		_ = handler.writeReason(ginContext, reasonModelListTooLarge)
@@ -221,8 +236,22 @@ func buildVisibleModelList(
 	value protocol.Protocol,
 	limit int64,
 ) ([]byte, error) {
+	return buildVisibleModelListWithContext(snapshot, nil, nil, accessKey, value, limit)
+}
+
+func buildVisibleModelListWithContext(
+	snapshot *state.ConfigSnapshot,
+	priceTable *pricing.Table,
+	catalogSnapshot *catalog.Snapshot,
+	accessKey state.AccessKeyView,
+	value protocol.Protocol,
+	limit int64,
+) ([]byte, error) {
 	if limit < 0 {
 		return nil, errModelListTooLarge
+	}
+	if value == protocol.OpenAICompletions {
+		return buildOpenAIModelList(snapshot, priceTable, catalogSnapshot, accessKey, limit)
 	}
 	ids, err := collectVisibleModelIDs(snapshot, accessKey, value, limit)
 	if err != nil {

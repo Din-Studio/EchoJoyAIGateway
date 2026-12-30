@@ -80,11 +80,12 @@ type ProjectUpstreamModelDTO struct {
 // ProjectModelDTO is one client model. Price is its unified outward price,
 // nil until configured. Only administrators see the cost of each source.
 type ProjectModelDTO struct {
-	ClientModel    string                    `json:"client_model"`
-	Price          *ClientModelPriceDTO      `json:"price"`
-	HasOverrides   bool                      `json:"has_overrides"`
-	Protocols      []protocol.Protocol       `json:"protocols"`
-	UpstreamModels []ProjectUpstreamModelDTO `json:"upstream_models"`
+	ClientModel    string                         `json:"client_model"`
+	Price          *ClientModelPriceDTO           `json:"price"`
+	Capability     *catalog.ClientModelCapability `json:"capability"`
+	HasOverrides   bool                           `json:"has_overrides"`
+	Protocols      []protocol.Protocol            `json:"protocols"`
+	UpstreamModels []ProjectUpstreamModelDTO      `json:"upstream_models"`
 }
 
 type ProjectModelSummaryDTO struct {
@@ -378,6 +379,18 @@ func (s *Service) ListProjectModels(ctx context.Context, query ProjectModelListQ
 		if len(dto.UpstreamModels) == 0 || !projectModelSearchMatch(dto, query.Search) {
 			continue
 		}
+		isAuto := false
+		if configSnapshot != nil && configSnapshot.AutoModels != nil && configSnapshot.AutoModels.Enabled() {
+			if entry, exists := configSnapshot.AutoModels.Lookup(record.clientModel); exists && entry.Enabled {
+				isAuto = true
+			}
+		}
+		dto.Capability = catalog.ResolveClientModelCapability(
+			projectModelBestCatalogMetadata(dto.UpstreamModels),
+			record.clientModel,
+			overrides,
+			isAuto,
+		)
 		result = append(result, dto)
 	}
 	sort.SliceStable(result, func(left, right int) bool { return result[left].ClientModel < result[right].ClientModel })
@@ -770,6 +783,48 @@ func projectModelCatalogReference(
 	return &ProjectModelCatalogReferenceDTO{
 		Source: source, ProviderID: providerID, ProviderName: providerName,
 		Model: projectModelCatalogModel(model),
+	}
+}
+
+func projectModelBestCatalogMetadata(upstreams []ProjectUpstreamModelDTO) *catalog.ModelMetadata {
+	var fallback *ProjectModelCatalogDTO
+	for index := range upstreams {
+		ref := upstreams[index].CatalogReference
+		if ref == nil {
+			continue
+		}
+		if ref.Source == "actual_provider" {
+			return projectModelCatalogToMetadata(ref.Model)
+		}
+		if fallback == nil {
+			model := ref.Model
+			fallback = &model
+		}
+	}
+	if fallback == nil {
+		return nil
+	}
+	return projectModelCatalogToMetadata(*fallback)
+}
+
+func projectModelCatalogToMetadata(model ProjectModelCatalogDTO) *catalog.ModelMetadata {
+	return &catalog.ModelMetadata{
+		Capabilities: catalog.ModelCapabilities{
+			Attachment:       cloneProjectBool(model.Capabilities.Attachment),
+			Reasoning:        cloneProjectBool(model.Capabilities.Reasoning),
+			ToolCall:         cloneProjectBool(model.Capabilities.ToolCall),
+			StructuredOutput: cloneProjectBool(model.Capabilities.StructuredOutput),
+			Temperature:      cloneProjectBool(model.Capabilities.Temperature),
+		},
+		Modalities: catalog.ModelModalities{
+			Input:  append([]string(nil), model.Modalities.Input...),
+			Output: append([]string(nil), model.Modalities.Output...),
+		},
+		Limits: catalog.ModelLimits{
+			Context: cloneProjectInt64(model.Limits.Context),
+			Input:   cloneProjectInt64(model.Limits.Input),
+			Output:  cloneProjectInt64(model.Limits.Output),
+		},
 	}
 }
 

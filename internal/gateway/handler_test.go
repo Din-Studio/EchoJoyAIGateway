@@ -1757,7 +1757,7 @@ func TestHandlerServesLocalModelEndpoints(t *testing.T) {
 		{
 			name: "OpenAI with Bearer", method: http.MethodGet, target: "/v1/models",
 			headers:  http.Header{"Authorization": {"Bearer gl-client"}},
-			expected: `{"object":"list","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load"},{"id":"beta","object":"model","created":1735689600,"owned_by":"gpt-load"},{"id":"zeta","object":"model","created":1735689600,"owned_by":"gpt-load"}]}`,
+			expected: `{"object":"list","access_key_price_multiplier":"1","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null},{"id":"beta","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null},{"id":"zeta","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null}]}`,
 		},
 		{
 			name: "Anthropic with Bearer", method: http.MethodGet, target: "/v1/models",
@@ -1767,7 +1767,7 @@ func TestHandlerServesLocalModelEndpoints(t *testing.T) {
 		{
 			name: "x-api-key alone stays OpenAI", method: http.MethodGet, target: "/v1/models",
 			headers:  http.Header{"X-Api-Key": {"gl-client"}},
-			expected: `{"object":"list","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load"},{"id":"beta","object":"model","created":1735689600,"owned_by":"gpt-load"},{"id":"zeta","object":"model","created":1735689600,"owned_by":"gpt-load"}]}`,
+			expected: `{"object":"list","access_key_price_multiplier":"1","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null},{"id":"beta","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null},{"id":"zeta","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null}]}`,
 		},
 		{
 			name: "Anthropic with x-api-key", method: http.MethodGet, target: "/v1/models",
@@ -1806,7 +1806,7 @@ func TestHandlerModelEndpointsApplyFiltersAndKeepEmptyShape(t *testing.T) {
 		request.Header.Set("Authorization", "Bearer gl-client")
 		recorder := httptest.NewRecorder()
 		engine.ServeHTTP(recorder, request)
-		assertJSONEqual(t, recorder.Body.String(), `{"object":"list","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load"}]}`)
+		assertJSONEqual(t, recorder.Body.String(), `{"object":"list","access_key_price_multiplier":"1","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null}]}`)
 		assertDebugHeaders(t, recorder.Header(), "", "0")
 	})
 
@@ -1818,7 +1818,7 @@ func TestHandlerModelEndpointsApplyFiltersAndKeepEmptyShape(t *testing.T) {
 		request.Header.Set("X-Api-Key", "gl-client")
 		recorder := httptest.NewRecorder()
 		engine.ServeHTTP(recorder, request)
-		assertJSONEqual(t, recorder.Body.String(), `{"object":"list","data":[]}`)
+		assertJSONEqual(t, recorder.Body.String(), `{"object":"list","access_key_price_multiplier":"1","data":[]}`)
 		assertDebugHeaders(t, recorder.Header(), "", "0")
 	})
 }
@@ -1872,7 +1872,7 @@ func TestHandlerModelEndpointHasNoDataPlaneSideEffects(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
 	}
-	assertJSONEqual(t, recorder.Body.String(), `{"object":"list","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load"}]}`)
+	assertJSONEqual(t, recorder.Body.String(), `{"object":"list","access_key_price_multiplier":"1","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"gpt-load","capability":null,"price":null}]}`)
 }
 
 func TestHandlerModelListOverflowReturnsSmallStableErrorWithoutPartialJSON(t *testing.T) {

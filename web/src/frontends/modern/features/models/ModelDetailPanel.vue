@@ -44,6 +44,7 @@ import ModelPricingDetails from './ModelPricingDetails.vue'
 import ModelPriceForm from './ModelPriceForm.vue'
 import ModelPriceRelations from './ModelPriceRelations.vue'
 import ModelPriceSetupDialog from './ModelPriceSetupDialog.vue'
+import ModelReasoningSection from './ModelReasoningSection.vue'
 
 const isMobile = useMobileLayout()
 const props = defineProps<{
@@ -132,6 +133,7 @@ function restoreClientPriceFromUpstream(): void {
 // 保存成功或放弃修改后，从服务端数据重建统一价草稿。
 const clientVersion = ref(0)
 const clientDirty = ref(false)
+const reasoningDirty = ref(false)
 const canSave = computed(() => Boolean(clientForm.value?.canSave))
 const saving = ref(false)
 const priceSetupOpen = ref(false)
@@ -332,6 +334,14 @@ async function reset(): Promise<void> {
               {{ t('modelManager.clientPricePending') }}
             </p>
           </AppFormSection>
+          <ModelReasoningSection
+            :model="model"
+            :admin="admin"
+            :capability="modelData.capability"
+            :disabled="busy"
+            @dirty="reasoningDirty = $event"
+            @saved="emit('changed')"
+          />
           <div class="modern-model-detail-navigation">
             <AppSearchSelect
               v-if="modelData.sources.length > 1"
@@ -579,7 +589,7 @@ async function reset(): Promise<void> {
   </DialogRoot>
   <AppDraftGuard
     ref="guard"
-    :dirty="clientDirty"
+    :dirty="clientDirty || reasoningDirty"
     :pending="busy"
     :query-scope="['model', 'source', 'group_status']"
   />

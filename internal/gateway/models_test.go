@@ -223,7 +223,7 @@ func TestMarshalModelList(t *testing.T) {
 	}{
 		{
 			name: "OpenAI", value: protocol.OpenAICompletions, ids: []string{"alpha", "zeta"},
-			expected: `{"object":"list","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"echojoy"},{"id":"zeta","object":"model","created":1735689600,"owned_by":"echojoy"}]}`,
+			expected: `{"object":"list","data":[{"id":"alpha","object":"model","created":1735689600,"owned_by":"echojoy","capability":null,"price":null},{"id":"zeta","object":"model","created":1735689600,"owned_by":"echojoy","capability":null,"price":null}]}`,
 		},
 		{
 			name: "Anthropic", value: protocol.Anthropic, ids: []string{"alpha", "zeta"},

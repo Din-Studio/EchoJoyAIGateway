@@ -18,11 +18,12 @@ import (
 )
 
 type ClientModelProfileDTO struct {
-	ClientModel  string                       `json:"client_model"`
-	Automatic    catalog.ClientModelProfile   `json:"automatic"`
-	Overrides    catalog.ClientModelOverrides `json:"overrides"`
-	Effective    catalog.ClientModelProfile   `json:"effective"`
-	HasOverrides bool                         `json:"has_overrides"`
+	ClientModel     string                       `json:"client_model"`
+	Automatic       catalog.ClientModelProfile   `json:"automatic"`
+	Overrides       catalog.ClientModelOverrides `json:"overrides"`
+	Effective       catalog.ClientModelProfile   `json:"effective"`
+	HasOverrides    bool                         `json:"has_overrides"`
+	MatchedTemplate bool                         `json:"matched_template"`
 }
 
 type ClientModelProfileUpdateRequest struct {
@@ -160,7 +161,21 @@ func clientModelProfile(snapshot *state.ConfigSnapshot, model string) (ClientMod
 	if err != nil {
 		return ClientModelProfileDTO{}, err
 	}
-	return ClientModelProfileDTO{ClientModel: model, Automatic: automatic, Overrides: overrides, Effective: effective, HasOverrides: !overrides.IsEmpty()}, nil
+	matchedTemplate := false
+	if !fallback {
+		matchedTemplate, err = catalog.HasBuiltInCodexTemplate(model)
+		if err != nil {
+			return ClientModelProfileDTO{}, err
+		}
+	}
+	return ClientModelProfileDTO{
+		ClientModel:     model,
+		Automatic:       automatic,
+		Overrides:       overrides,
+		Effective:       effective,
+		HasOverrides:    !overrides.IsEmpty(),
+		MatchedTemplate: matchedTemplate,
+	}, nil
 }
 
 func saveClientModelOverrides(tx *gorm.DB, model string, overrides catalog.ClientModelOverrides) error {

@@ -63,6 +63,55 @@ func TestNewTableRequiresExactChannelModelIdentity(t *testing.T) {
 	}
 }
 
+func TestTableLookupClientReturnsClonedRuleAndNeverFallsBackToUpstream(t *testing.T) {
+	var nilTable *Table
+	if got, ok := nilTable.LookupClient("gpt-4o"); ok || got.ClientModel != "" {
+		t.Fatalf("nil LookupClient() = %#v, %t; want empty, false", got, ok)
+	}
+
+	table, err := NewTableWithClientRules(
+		[]Rule{{
+			Identity: Identity{ChannelID: "openai", ModelID: "upstream-only"},
+			Prices:   Prices{Input: Price{NanoUSDPerMillion: 5_000_000_000, Set: true}},
+		}},
+		[]ClientRule{{
+			ClientModel: "public-model",
+			Prices: Prices{
+				Input:  Price{NanoUSDPerMillion: 2_000_000_000, Set: true},
+				Output: Price{NanoUSDPerMillion: 8_000_000_000, Set: true},
+			},
+			ContextTiers: []ContextTier{{
+				InputThresholdTokens: 128_000,
+				Prices:               Prices{Input: Price{NanoUSDPerMillion: 4_000_000_000, Set: true}},
+			}},
+			ModeSchedules: map[Mode]Schedule{
+				ModeFast: {Prices: Prices{Input: Price{NanoUSDPerMillion: 3_000_000_000, Set: true}}},
+			},
+		}},
+	)
+	if err != nil {
+		t.Fatalf("NewTableWithClientRules() error = %v", err)
+	}
+
+	if _, ok := table.LookupClient("upstream-only"); ok {
+		t.Fatal("LookupClient() unexpectedly returned upstream-only rule")
+	}
+
+	got, ok := table.LookupClient("public-model")
+	if !ok || got.ClientModel != "public-model" || got.Prices.Input.NanoUSDPerMillion != 2_000_000_000 ||
+		len(got.ContextTiers) != 1 || got.ModeSchedules[ModeFast].Prices.Input.NanoUSDPerMillion != 3_000_000_000 {
+		t.Fatalf("LookupClient(public-model) = %#v, %t", got, ok)
+	}
+
+	// Mutating the returned copy must not affect the table.
+	got.ContextTiers[0].InputThresholdTokens = 999
+	delete(got.ModeSchedules, ModeFast)
+	reloaded, ok := table.LookupClient("public-model")
+	if !ok || reloaded.ContextTiers[0].InputThresholdTokens != 128_000 || len(reloaded.ModeSchedules) != 1 {
+		t.Fatalf("LookupClient() returned aliased state: %#v", reloaded)
+	}
+}
+
 func TestNewTableRejectsInvalidIdentityAndDuplicates(t *testing.T) {
 	valid := Identity{ChannelID: "openai", ModelID: "gpt-4.1"}
 	invalid := []Identity{

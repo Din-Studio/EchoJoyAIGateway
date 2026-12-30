@@ -63,3 +63,51 @@ func TestAutomaticPriceProviderPriority(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotLookupModelPrefersExactProviderThenPriorityOrder(t *testing.T) {
+	yes, no := true, false
+	snapshot := &Snapshot{
+		Providers: map[string]Provider{
+			"zeta-custom": {
+				ID: "zeta-custom",
+				Models: map[string]Model{
+					"custom-only": {ID: "custom-only", Metadata: ModelMetadata{Capabilities: ModelCapabilities{ToolCall: &yes}}},
+				},
+			},
+			"openrouter": {
+				ID: "openrouter",
+				Models: map[string]Model{
+					"shared": {ID: "shared", Metadata: ModelMetadata{Capabilities: ModelCapabilities{Reasoning: &no}}},
+				},
+			},
+			"openai": {
+				ID: "openai",
+				Models: map[string]Model{
+					"shared": {ID: "shared", Metadata: ModelMetadata{Capabilities: ModelCapabilities{Reasoning: &yes}}},
+				},
+			},
+		},
+	}
+
+	model, providerID, exact, ok := snapshot.LookupModel("openrouter", "shared")
+	if !ok || !exact || providerID != "openrouter" || model.Metadata.Capabilities.Reasoning == nil || *model.Metadata.Capabilities.Reasoning {
+		t.Fatalf("LookupModel(exact openrouter) = %#v, %q, exact=%t, ok=%t", model, providerID, exact, ok)
+	}
+
+	model, providerID, exact, ok = snapshot.LookupModel("missing-provider", "shared")
+	if !ok || exact || providerID != "openai" || model.Metadata.Capabilities.Reasoning == nil || !*model.Metadata.Capabilities.Reasoning {
+		t.Fatalf("LookupModel(fallback priority) = %#v, %q, exact=%t, ok=%t", model, providerID, exact, ok)
+	}
+
+	model, providerID, exact, ok = snapshot.LookupModel("", "custom-only")
+	if !ok || exact || providerID != "zeta-custom" || model.Metadata.Capabilities.ToolCall == nil || !*model.Metadata.Capabilities.ToolCall {
+		t.Fatalf("LookupModel(custom fallback) = %#v, %q, exact=%t, ok=%t", model, providerID, exact, ok)
+	}
+
+	// Mutating the returned model must not corrupt the snapshot.
+	*model.Metadata.Capabilities.ToolCall = false
+	reloaded, ok := snapshot.LookupExactModel("zeta-custom", "custom-only")
+	if !ok || reloaded.Metadata.Capabilities.ToolCall == nil || !*reloaded.Metadata.Capabilities.ToolCall {
+		t.Fatalf("LookupModel() returned aliased snapshot pointer: %#v", reloaded)
+	}
+}

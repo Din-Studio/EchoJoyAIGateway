@@ -36,6 +36,228 @@ var (
 	codexModelCatalogErr  error
 )
 
+// ClientModelCapability is the unified outward capability view of a client
+// model, merging catalog metadata with exact built-in Codex template entries
+// and explicit ClientModelOverrides without falling back to gpt-5.5.
+type ClientModelCapability struct {
+	Attachment                     *bool                  `json:"attachment,omitempty"`
+	Reasoning                      *bool                  `json:"reasoning,omitempty"`
+	ToolCall                       *bool                  `json:"tool_call,omitempty"`
+	StructuredOutput               *bool                  `json:"structured_output,omitempty"`
+	Temperature                    *bool                  `json:"temperature,omitempty"`
+	Modalities                     *ClientModelModalities `json:"modalities,omitempty"`
+	Limits                         *ClientModelLimits     `json:"limits,omitempty"`
+	SupportedReasoningLevels       []string               `json:"supported_reasoning_levels,omitempty"`
+	DefaultReasoningLevel          *string                `json:"default_reasoning_level,omitempty"`
+	SupportsReasoningEffortUpdates *bool                  `json:"supports_reasoning_effort_updates,omitempty"`
+	ServiceTiers                   []string               `json:"service_tiers,omitempty"`
+}
+
+// ClientModelModalities describes supported input and output modalities.
+type ClientModelModalities struct {
+	Input  []string `json:"input,omitempty"`
+	Output []string `json:"output,omitempty"`
+}
+
+// ClientModelLimits describes context and token limits.
+type ClientModelLimits struct {
+	Context *int64 `json:"context,omitempty"`
+	Input   *int64 `json:"input,omitempty"`
+	Output  *int64 `json:"output,omitempty"`
+}
+
+// ResolveClientModelCapability merges optional catalog metadata with exact
+// built-in Codex template capabilities (when !forceNoTemplate) and explicit
+// overrides. Returns nil when no capability field is available.
+func ResolveClientModelCapability(
+	metadata *ModelMetadata,
+	model string,
+	overrides ClientModelOverrides,
+	forceNoTemplate bool,
+) *ClientModelCapability {
+	var result ClientModelCapability
+	hasAny := false
+
+	if metadata != nil {
+		if metadata.Capabilities.Attachment != nil {
+			result.Attachment = cloneBool(metadata.Capabilities.Attachment)
+			hasAny = true
+		}
+		if metadata.Capabilities.Reasoning != nil {
+			result.Reasoning = cloneBool(metadata.Capabilities.Reasoning)
+			hasAny = true
+		}
+		if metadata.Capabilities.ToolCall != nil {
+			result.ToolCall = cloneBool(metadata.Capabilities.ToolCall)
+			hasAny = true
+		}
+		if metadata.Capabilities.StructuredOutput != nil {
+			result.StructuredOutput = cloneBool(metadata.Capabilities.StructuredOutput)
+			hasAny = true
+		}
+		if metadata.Capabilities.Temperature != nil {
+			result.Temperature = cloneBool(metadata.Capabilities.Temperature)
+			hasAny = true
+		}
+		if len(metadata.Modalities.Input) > 0 || len(metadata.Modalities.Output) > 0 {
+			result.Modalities = &ClientModelModalities{
+				Input:  append([]string(nil), metadata.Modalities.Input...),
+				Output: append([]string(nil), metadata.Modalities.Output...),
+			}
+			hasAny = true
+		}
+		if metadata.Limits.Context != nil || metadata.Limits.Input != nil || metadata.Limits.Output != nil {
+			result.Limits = &ClientModelLimits{
+				Context: cloneInt64(metadata.Limits.Context),
+				Input:   cloneInt64(metadata.Limits.Input),
+				Output:  cloneInt64(metadata.Limits.Output),
+			}
+			hasAny = true
+		}
+	}
+
+	exactProfile, matched, err := ResolveExactClientModelCapabilities(model, overrides, forceNoTemplate)
+	if err == nil && matched {
+		if len(exactProfile.SupportedReasoningLevels) > 0 {
+			result.SupportedReasoningLevels = exactProfile.SupportedReasoningLevels
+			hasAny = true
+		}
+		if exactProfile.DefaultReasoningLevel != nil {
+			result.DefaultReasoningLevel = exactProfile.DefaultReasoningLevel
+			hasAny = true
+		}
+		if exactProfile.SupportsReasoningEffortUpdates != nil {
+			result.SupportsReasoningEffortUpdates = exactProfile.SupportsReasoningEffortUpdates
+			hasAny = true
+		}
+		if exactProfile.ContextWindow != nil && (exactProfile.ContextWindowOverridden || result.Limits == nil || result.Limits.Context == nil) {
+			if result.Limits == nil {
+				result.Limits = &ClientModelLimits{}
+			}
+			result.Limits.Context = exactProfile.ContextWindow
+			hasAny = true
+		}
+		if len(exactProfile.InputModalities) > 0 && (exactProfile.InputModalitiesOverridden || result.Modalities == nil || len(result.Modalities.Input) == 0) {
+			if result.Modalities == nil {
+				result.Modalities = &ClientModelModalities{}
+			}
+			result.Modalities.Input = exactProfile.InputModalities
+			hasAny = true
+		}
+		if len(exactProfile.ServiceTiers) > 0 {
+			result.ServiceTiers = exactProfile.ServiceTiers
+			hasAny = true
+		}
+	}
+
+	if !hasAny {
+		return nil
+	}
+	return &result
+}
+
+// ExactClientModelCapabilities holds model capabilities resolved strictly from
+// an exact built-in Codex template match (when allowed) and explicit
+// ClientModelOverrides, without falling back to the generic gpt-5.5 template.
+type ExactClientModelCapabilities struct {
+	ContextWindow                  *int64
+	InputModalities                []string
+	SupportedReasoningLevels       []string
+	DefaultReasoningLevel          *string
+	SupportsReasoningEffortUpdates *bool
+	ServiceTiers                   []string
+	ContextWindowOverridden        bool
+	InputModalitiesOverridden      bool
+	ServiceTiersOverridden         bool
+}
+
+// HasBuiltInCodexTemplate reports whether model exactly matches one of the
+// built-in Codex client model templates without falling back to codexFallbackModel.
+func HasBuiltInCodexTemplate(model string) (bool, error) {
+	catalog, err := loadCodexModelCatalog()
+	if err != nil {
+		return false, err
+	}
+	_, matched := catalog.models[model]
+	return matched, nil
+}
+
+// ResolveExactClientModelCapabilities resolves capability fields from exact
+// built-in Codex template matches and explicit admin overrides without falling
+// back to codexFallbackModel.
+func ResolveExactClientModelCapabilities(
+	model string,
+	overrides ClientModelOverrides,
+	forceNoTemplate bool,
+) (ExactClientModelCapabilities, bool, error) {
+	catalog, err := loadCodexModelCatalog()
+	if err != nil {
+		return ExactClientModelCapabilities{}, false, err
+	}
+	template, matched := catalog.models[model]
+	if forceNoTemplate {
+		matched = false
+	}
+	if matched {
+		automatic, err := clientModelProfileFromTemplate(template)
+		if err != nil {
+			return ExactClientModelCapabilities{}, false, fmt.Errorf("resolve Codex model %q: %w", model, err)
+		}
+		effective := automatic.Apply(overrides)
+		updates := modelcatalog.SupportsReasoningUpdates(model)
+		var defaultLevel *string
+		if effective.DefaultReasoningLevel != "" {
+			value := effective.DefaultReasoningLevel
+			defaultLevel = &value
+		}
+		return ExactClientModelCapabilities{
+			ContextWindow:                  cloneProfileValue(effective.ContextWindow),
+			InputModalities:                append([]string(nil), effective.InputModalities...),
+			SupportedReasoningLevels:       append([]string(nil), effective.SupportedReasoningLevels...),
+			DefaultReasoningLevel:          defaultLevel,
+			SupportsReasoningEffortUpdates: &updates,
+			ServiceTiers:                   append([]string(nil), effective.ServiceTiers...),
+			ContextWindowOverridden:        overrides.ContextWindow != nil,
+			InputModalitiesOverridden:      overrides.InputModalities != nil,
+			ServiceTiersOverridden:         overrides.ServiceTiers != nil,
+		}, true, nil
+	}
+
+	var result ExactClientModelCapabilities
+	hasAny := false
+	if overrides.ContextWindow != nil {
+		result.ContextWindow = cloneProfileValue(overrides.ContextWindow)
+		result.ContextWindowOverridden = true
+		hasAny = true
+	}
+	if overrides.InputModalities != nil && len(*overrides.InputModalities) > 0 {
+		result.InputModalities = append([]string(nil), (*overrides.InputModalities)...)
+		result.InputModalitiesOverridden = true
+		hasAny = true
+	}
+	if overrides.SupportedReasoningLevels != nil && len(*overrides.SupportedReasoningLevels) > 0 {
+		result.SupportedReasoningLevels = append([]string(nil), (*overrides.SupportedReasoningLevels)...)
+		preferred := ""
+		if overrides.DefaultReasoningLevel != nil {
+			preferred = *overrides.DefaultReasoningLevel
+		}
+		if resolved := resolveDefaultReasoningLevel(result.SupportedReasoningLevels, preferred); resolved != "" {
+			result.DefaultReasoningLevel = &resolved
+		}
+		hasAny = true
+	} else if overrides.DefaultReasoningLevel != nil && strings.TrimSpace(*overrides.DefaultReasoningLevel) != "" {
+		resolved := strings.TrimSpace(*overrides.DefaultReasoningLevel)
+		result.DefaultReasoningLevel = &resolved
+		hasAny = true
+	}
+	if overrides.ServiceTiers != nil && len(*overrides.ServiceTiers) > 0 {
+		result.ServiceTiers = append([]string(nil), (*overrides.ServiceTiers)...)
+		result.ServiceTiersOverridden = true
+		hasAny = true
+	}
+	return result, hasAny, nil
+}
+
 // BuildCodexCatalogModel 用同一资料契约生成普通模型或虚拟模型的目录条目。
 func BuildCodexCatalogModel(
 	model string,
